@@ -23,7 +23,8 @@ import sources
 import store as s
 
 ROOT = Path(__file__).resolve().parent
-SRC = ROOT / "runtime" / "wechrss-src"
+VENDOR_SRC = ROOT / "vendor" / "wechrss"
+SRC = VENDOR_SRC if (VENDOR_SRC / "weread_auth.py").is_file() else (ROOT / "runtime" / "wechrss-src")
 
 SHORT_PATH = re.compile(r"^/s/([A-Za-z0-9_-]{1,128})$")
 BOOK_ID_RE = re.compile(r"^MP_WXS_(\d{5,20})$")
