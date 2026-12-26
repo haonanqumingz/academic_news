@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "labbrief-ris"
+version = "0.1.0"
+description = "Offline RIS to lab.source v1 JSONL converter"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+labris = "labris:main"
+
+[tool.setuptools]
+py-modules = ["labris"]
+
+[tool.ruff]
+line-length = 105

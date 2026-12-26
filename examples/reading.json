@@ -1,0 +1,80 @@
+[
+  {
+    "type": "paper",
+    "title": "Investigating thermal transport across oxide layers at hybrid bonding metal interfaces via machine learning potentials",
+    "doi": "10.1038/s41524-026-02403-4",
+    "url": "https://www.nature.com/articles/s41524-026-02403-4",
+    "authors": "Yang Xi; Zhiqiang Tian; Qing Peng; Zhaochang Peng; Zhipeng Niu; Fang Dong; Sheng Liu",
+    "journal": "npj Computational Materials",
+    "date": "2026-12-09",
+    "source": "npj Computational Materials",
+    "evidence": "期刊摘要解读",
+    "tags": [
+      "机器学习势",
+      "分子动力学",
+      "第一性原理",
+      "界面传热"
+    ],
+    "summary": "三维芯片混合键合时，铜表面形成的氧化亚铜层会增加界面热阻。作者为 Cu/Cu₂O 界面开发了神经进化势（NEP），用密度泛函理论计算结果检验晶格热导率、声子色散和径向分布函数，再通过非平衡分子动力学模拟研究传热。升温使界面两侧的声子态密度重叠增大，热阻随之下降。在所比较的晶向中，Cu₂O(110) 的界面热阻最低，作者将其归因于低频声子传热增强。施加压应变或减薄氧化层也能改善传热。"
+  },
+  {
+    "type": "paper",
+    "title": "Finite-temperature thermodynamics of Cu(100) oxidation: missing-row reconstruction, defects, and order-disorder transition from nested sampling",
+    "doi": "10.1038/s41524-026-02401-6",
+    "url": "https://doi.org/10.1038/s41524-026-02401-6",
+    "authors": "Felix Riccius; Karsten Reuter; Hendrik H. Heenen; Jutta Rogal",
+    "journal": "npj Computational Materials",
+    "source": "npj Computational Materials",
+    "date": "2026-12-09",
+    "tags": [
+      "机器学习势",
+      "嵌套采样",
+      "表面重构"
+    ],
+    "evidence": "论文摘要解读",
+    "summary": "铜表面在氧化初期会形成哪些结构，又如何随温度改变？研究者用机器学习原子间势加速能量计算，结合 GPU 上的嵌套采样与为表面设计的采样移动，估算配分函数。这样可以从采样结果中计算不同温度下的系综平均，无须事先列出全部候选结构。应用于 Cu(100) 表面时，该方法重现了实验观察到的缺行重构，并追踪了缺陷态出现以及重构表面从有序到无序的转变。"
+  },
+  {
+    "type": "paper",
+    "title": "EPW-VASP interface for first-principles calculations of electron-phonon interactions",
+    "doi": "10.1038/s41524-026-02305-5",
+    "url": "https://doi.org/10.1038/s41524-026-02305-5",
+    "date": "2026-12-07",
+    "source": "npj Computational Materials",
+    "journal": "npj Computational Materials",
+    "authors": "Danylo Radevych et al.",
+    "tags": [
+      "声子",
+      "VASP",
+      "第一性原理"
+    ],
+    "evidence": "论文摘要解读",
+    "summary": "研究团队把 VASP 超胞有限差分得到的电子–声子矩阵元与 EPW 的 Wannier 插值相结合，让研究者能在精细网格上研究温度相关过程。作者以 MgB₂ 和 AgBC 的双能隙超导，以及 Si 与立方 BN 中的载流子迁移率为例检验接口，还比较了三种交换关联泛函对结果的影响。"
+  },
+  {
+    "type": "paper",
+    "title": "Predictive parametric inference of lithium-ion battery degradation trajectory through high-throughput physics-based simulation",
+    "doi": "10.1038/s41524-026-02421-2",
+    "url": "https://doi.org/10.1038/s41524-026-02421-2",
+    "date": "2026-12-10",
+    "journal": "npj Computational Materials",
+    "authors": "Peiheng Lai et al.",
+    "tags": [
+      "锂电池"
+    ],
+    "source": "Crossref"
+  },
+  {
+    "type": "ai",
+    "title": "How teams across MIXI build software with Codex",
+    "url": "https://openai.com/business/customer-stories/mixi-codex",
+    "date": "2026-12-14",
+    "source": "OpenAI",
+    "tags": [
+      "智能体",
+      "编程"
+    ],
+    "summary": "OpenAI 分享了 MIXI 使用 Codex 测试移动游戏、开发团队内部工具，以及将传感器接入机器人原型的案例。",
+    "evidence": "官方报道摘编"
+  }
+]
