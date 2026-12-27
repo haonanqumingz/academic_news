@@ -22,7 +22,21 @@ py -3.12 -m venv .venv
 .\build-desktop.ps1
 ```
 
-[构建脚本](../build-desktop.ps1) 使用 [PyInstaller 配置](../packaging/windows/LabBrief.spec) 和[应用图标](../packaging/windows/LabBrief.ico)，生成 `dist\LabBrief.exe`，并把程序和 [Windows 使用手册](Windows-Readme.txt) 打入 `dist\LabBrief-0.11.0-windows-x64.zip`。
+[构建脚本](../build-desktop.ps1) 使用 [PyInstaller 配置](../packaging/windows/LabBrief.spec) 和[应用图标](../packaging/windows/LabBrief.ico)，生成 `dist\LabBrief.exe`，并把程序和 [Windows 使用手册](Windows-Readme.txt) 打入 `dist\LabBrief-1.0.0-windows-x64.zip`。托盘、EXE 文件属性和压缩包名使用 [labbrief/__init__.py](../labbrief/__init__.py) 中的版本号。
+
+个人版在顶部「添加公众号」输入名称、微信文章链接或公开 HTTPS RSS/Atom 地址。可以直接订阅目录外单个公众号的公开源，地址不能带登录信息、查询参数或重定向。首次读取会检查频道名称和微信原文链接。仅有短链接时依赖提供方标注的频道名。未找到持续更新源时仍能收藏单篇。
+
+内置[主目录快照](../labbrief/feeds/wechat_accounts.json)来自 [Wechat-Scholar](https://github.com/osnsyc/Wechat-Scholar/blob/main/channels.json) 及其 RSS，保留频道文件名、名称和公开文章链接中一致的 `__biz`。[扩展目录](../labbrief/feeds/wx_directory.json)来自 [Wechat2RSS](https://wechat2rss.xlab.app/list/all) 和 [DecemberPei](https://decemberpei.cyou/wechatrss/)，仅保存频道名称和公开订阅路径。点「更新目录」分别刷新三个列表，失败的列表保留旧数据。陌生短链接尝试读取微信公开页面，遇到验证可改用名称添加。
+
+学术之友、计算材料学可通过 [ABACUS 新闻索引](https://mcresearch.github.io/abacus-user-guide/news.html) 和 [西安交大教师主页](https://gr.xjtu.edu.cn/pli/zh_CN/zdylm/1068311/list/index.htm) 中署名明确的链接追踪。仅部分收录。关联主题与推文原题分开标注。缺少文章日期的记录可浏览，不进入近期晨报。
+
+「更多 → 公众号」默认只显示符合论文关注条件的文章。「文献库 → 相关」使用同一套订阅筛选和个人排序，保留主动收录与阅读记录，不受晨报名额限制。通过顶部检索可查找默认列表以外的条目。
+
+微信接收推文时，先开启「订阅设置 → 论文筛选与来源 → 公众号精选」，再到「订阅设置 → 文献工具」勾选「随微信晨报附上公众号精选」。要让手动订阅也参与筛选，再勾选「包含我订阅的公众号」，点击「保存推送设置」并确认。新开关默认关闭，升级后沿用原来的推送范围。
+
+开启后，当前和今后手动订阅的 Wechat-Scholar、公开 RSS/Atom 和公开科研索引与内置来源共用每天最多 2 个推文名额。只选近 7 天内日期明确、符合科研兴趣的公开推文，不足不凑数。取消订阅后，该来源不再参与推送。随论文仅发送公众号名称、推文标题、日期和微信原文链接，不发送 RSS 地址或个人收藏摘录。推文不进入自动模型解读。
+
+桌面晨报复用微信的中文导读，支持在今日及往期晨报中手动补译。手动补译与微信发送记录独立。两端的「中文科研导读（DeepSeek 账号）」依赖当前 Windows 用户已登录的 DeepSeek Harness 和 PATH 中的 Node.js。本机验证使用 Harness 0.2.2-rc.5、Node.js 24.12.0 及 npm 默认用户安装目录 `%APPDATA%\npm\node_modules\@deepseek-ai\dsh`。这些依赖和个人账号均不打包。其他晨报模式可独立使用。用量与数据范围见 [Windows 使用手册](Windows-Readme.txt)。
 
 单独调试窗口可运行 `.\.venv\Scripts\python.exe desktop.py`，默认与打包程序共用当前用户的个人库。开发测试时可在独立进程中将 `LOCALAPPDATA` 指向临时目录。
 
@@ -45,13 +59,13 @@ py -3.12 -m venv .venv
 
 个人订阅中可选「个人晨报每个板块首条用收藏卡片发送」，默认关闭。启用后，每个有内容的板块首条单独发卡片，其他条目按原方式合并为文字，可能增加分段数量。模板卡片依据[官方交互示例](https://github.com/WecomTeam/aibot-node-sdk#模板卡片交互)。实际群卡片权限、客户端显示和跨日主动触达需在目标企业单独验证。
 
-## 通过 WechRss 添加公众号
+## 团队版通过 WechRss 添加公众号
 
 1. 每位成员在[公众号页](http://127.0.0.1:18764/#wechat)点击「微信扫码登录」，用自己的微信扫码授权微信读书。管理员无需也不再统一代登录。登录、公众号查询与取文均直连腾讯微信读书与微信接口，不依赖第三方中转服务。
 2. 登录后粘贴任意一篇公开公众号文章链接（`https://mp.weixin.qq.com/s/…` 或带 `__biz` 参数的完整链接，也支持直接填 `MP_WXS_…`），选择板块，点击「识别并订阅」。若尚未登录或暂时无法识别，链接会保存在个人「待识别」列表，稍后可点「重试」或移除。
 3. 每位成员的微信读书凭据独立保存在 `runtime/wechrss/user-<id>.json` 中，与 `team.sqlite3` 分离，不会随 `manage.py backup` 导出，也不会被管理员或其他成员查看或共用。成员点击「退出登录」或被管理员移除时立即清除凭据。每次同步保留最新至多 10 篇不同题录，缓存 10 分钟，不调用大模型。个人订阅不会自动进入群推荐。
 
-## 每日投递与公众号
+## 团队版每日投递与公众号
 
 双击 [start-team.cmd](../start-team.cmd) 启动时允许第一位在用管理员和已关联群定时收报。只给管理员私发时运行 `python team.py`。两种入口均需管理员打开「真实投递」并保持机器人在线。检查后台中个人、群两行的时间与就绪状态，个人投递和群投递分别在订阅设置中开关。服务重启后重新填写原机器人的凭据，无需重复绑定。电脑关机、休眠或断网时无法保证送达。错过时间后启动或唤醒只补生成当日网页存档，不补发企微。投递状态见「往期与投递」。
 

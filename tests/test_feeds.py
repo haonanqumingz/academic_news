@@ -1,6 +1,7 @@
 """Exercise subscriptions and morning delivery without contacting external services."""
 
 import asyncio
+import base64
 import datetime as dt
 import json
 import os
@@ -8,6 +9,8 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
+
+import requests
 
 import server
 from labbrief import editions, store as s
@@ -79,6 +82,43 @@ class Feeds(unittest.TestCase):
             self.assertEqual([r["title"] for r in rows], [f"新闻 {n}" for n in range(12, 2, -1)])
         self.assertEqual(len(sources.read_source("hf")), 14)
         self.assertEqual(wxfeeds.change(1, FEED, "follow", "ai")["count"], 10)
+
+    def test_public_post_links_remove_tracking_and_reject_invalid_targets(self):
+        base = "https://mp.weixin.qq.com/s?__biz=MjM5MDIyMQ%3D%3D&mid=321&idx=1&sn=" + "a"*32
+        self.assertEqual(wxfeeds.article_link(base + "&scene=9&chksm=test"), base)
+        for link in (base.replace("https://", "https://abc@"), base + "&idx=2",
+                     base.replace("mp.weixin.qq.com", "example.org"), base.replace("321", "x"),
+                     base.split("&sn")[0], "MP_WXS_12345678", "https://mp.weixin.qq.com/s/abc"):
+            self.assertEqual(wxfeeds.article_link(link), "")
+        self.assertEqual(wxfeeds.article_link("http://mp.weixin.qq.com/s/" + "a"*22 + "?scene=1"),
+                         "https://mp.weixin.qq.com/s/" + "a"*22)
+
+    def test_public_feed_fallback_reads_only_same_github_file(self):
+        data = json.dumps({"encoding": "base64", "content": base64.b64encode(XML).decode()}).encode()
+        response = requests.Response()
+        response.status_code = 503
+        self.fetch.side_effect = [requests.HTTPError(response=response), data]
+        self.assertEqual(sources.wechat_data("channels/" + FEED), XML)
+        self.assertEqual(self.fetch.call_args.args[0],
+                         "https://api.github.com/repos/osnsyc/Wechat-Scholar/contents/channels/" + FEED)
+        response.status_code = 429
+        self.fetch.side_effect = requests.HTTPError(response=response)
+        with self.assertRaises(requests.HTTPError):
+            sources.wechat_data("channels/" + FEED)
+        with self.assertRaises(ValueError):
+            sources.wechat_data("../README.md")
+        self.assertEqual(self.fetch.call_count, 3)
+
+    def test_personal_public_sources_consider_more_than_the_first_ten(self):
+        self.fetch.return_value = ("<rss><channel>" + "".join(
+            f"<item><title>论文 {i}</title><link>https://mp.weixin.qq.com/s/{i:022d}</link>"
+            f"<pubDate>2026-12-18T10:{i:02}:00+08:00</pubDate></item>" for i in range(55)
+        ) + "</channel></rss>").encode()
+        with patch.dict(os.environ, LAB_MODE="personal"):
+            posts = sources.read_source("wxmat")
+            self.assertEqual(len(posts), 50)
+            self.assertEqual(posts[27]["title"], "论文 27")
+            self.assertEqual(len(wxfeeds.fetch_feed(FEED)), 10)
 
     def test_attribution_and_index_cache(self):
         sample = """<title>晶体结构 - 文章   开物量子开发者社区 </title>

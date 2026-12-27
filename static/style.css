@@ -2484,6 +2484,54 @@ dialog::backdrop {
   }
 }
 
+.wx-finder {
+  gap: 10px;
+  overflow-wrap: anywhere;
+}
+.wx-finder > div:empty {
+  display: none;
+}
+.wx-query {
+  font-size: 15px;
+  padding: 11px 12px;
+}
+.wx-result {
+  padding: 9px 0;
+  border-bottom: 1px solid var(--rule-soft);
+  font-size: 14px;
+}
+.wx-result strong + .tag {
+  margin-left: 6px;
+}
+.wx-result > .tag {
+  flex: none;
+}
+.wx-result .btn {
+  padding: 5px 14px;
+}
+.wx-matches > .text-link {
+  margin-top: 10px;
+}
+.wx-bookmark input {
+  flex: 1 1 190px;
+}
+.wx-quick span {
+  display: inline;
+}
+@media (max-width: 430px) {
+  .wx-quick svg {
+    display: none;
+  }
+  .wx-query {
+    padding-inline: 8px;
+    font-size: 13px;
+  }
+}
+@media (max-width: 360px) {
+  .personal .masthead .brand-seal {
+    display: none;
+  }
+}
 .wx-picker,
 .wx-post {
   display: grid;
@@ -3534,6 +3582,49 @@ dialog::backdrop {
   color: var(--accent);
 }
 
+.daily-post {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.daily-post .between {
+  gap: 6px 14px;
+}
+
+.daily-post .between small {
+  flex: 1 1 180px;
+}
+
+.daily-guide > p + p,
+.daily-guide details p {
+  margin-top: 6px;
+}
+
+.daily-guide strong {
+  margin-right: 0.65em;
+  font-size: 0.9em;
+  color: var(--c-paper);
+}
+
+.daily-guide details {
+  clear: both;
+  margin-top: 10px;
+}
+
+.daily-guide summary {
+  width: fit-content;
+  color: var(--accent);
+  font-size: 14px;
+  font-weight: 550;
+  cursor: pointer;
+}
+
+.daily-guide details p {
+  padding-left: 14px;
+  border-left: 2px solid var(--rule);
+  white-space: pre-line;
+}
+
 .personal .mag-figure {
   float: right;
   margin: 4px 0 10px 20px;
@@ -4354,6 +4445,14 @@ button.insight-bar:hover,
 
 .reading-tool .tool-error {
   color: var(--accent);
+}
+
+.reading-tool .wechat-subscriptions {
+  margin-inline-start: 24px;
+}
+
+.wechat-subscriptions input:disabled + span {
+  color: var(--muted);
 }
 
 .reading-tool .vault-choice,

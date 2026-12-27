@@ -54,17 +54,25 @@ class RecommendationQuality(unittest.TestCase):
         generic = self.add("SiC color centers", journal="Nature")
         self.check([target, generic])
 
+    def test_strong_verified_paper_can_outweigh_a_weak_new_title_but_not_forever(self):
+        self.topic["any"].append("phonon transmission")
+        source = dict(evidence="论文摘要", excerpt="We measured thermal boundary conductance.")
+        strong = self.add("SiC thermal boundary conductance and phonon transmission", age=16, **source)
+        older = self.add("Thermal boundary conductance in SiC and phonon transmission", age=31, **source)
+        recent = self.add("SiC color centers")
+        self.check([strong, recent, older])
+
     def test_repeated_spellings_do_not_multiply_subscription_points(self):
         self.topic["any"] = ["自热", "Self-heating", "self heating", "TCAD"]
         specific = self.add("TCAD and self-heating in transistors")
         redundant = self.add("Self heating / self-heating 自热")
         self.check([specific, redundant])
 
-    def test_weak_metadata_does_not_outvote_a_title(self):
+    def test_weak_metadata_does_not_fill_a_vacant_slot(self):
         self.topic["any"] = ["SiC", "TCAD", "MOSFET", "Interface"]
         focused = self.add("SiC hot carrier degradation")
-        weak = self.add("Noise in detectors", journal="TCAD", authors="Interface", summary="MOSFET")
-        self.check([focused, weak])
+        self.add("Noise in detectors", journal="TCAD", authors="Interface", summary="MOSFET")
+        self.check([focused])
 
     def test_versions_share_one_slot_and_dismissal_is_respected(self):
         name = "Thermal boundary conductance in SiC junctions"
@@ -102,6 +110,35 @@ class RecommendationQuality(unittest.TestCase):
         with patch("labbrief.recommendations.editor.get_curation", return_value=picked):
             rows, _ = editor.selection(self.c, 1, self.pref)
         self.assertEqual([p["id"] for p in rows], [other])
+
+    def test_arxiv_doi_and_version_links_survive_changed_titles_as_one_work(self):
+        self.topic.update(preprints=True)
+        old = self.add("SiC preprint", url="https://arxiv.org/abs/2501.00001v1", preprint=True)
+        self.add("Revised analysis of SiC", doi="10.48550/arXiv.2501.00001", preprint=True, age=1)
+        other = self.add("Other SiC study", url="https://arxiv.org/abs/2501.00002v1")
+        self.issue(old, 1)
+        self.check([other])
+        self.add("Revised SiC study", url="https://arxiv.org/abs/2501.00002v2", age=2)
+        self.check([other])
+
+    def test_link_only_formal_dois_remain_distinct_and_arxiv_doi_is_a_preprint(self):
+        name = "Thermal boundary conductance in crystalline SiC films"
+        journal = self.add(name, doi="10.1234/official")
+        other = self.add(name, url="https://doi.org/10.1234/different")
+        self.add("Unrelated SiC manuscript", doi="10.48550/arxiv.2501.00002")
+        self.topic["preprints"] = False
+        self.check([other, journal])
+
+    def test_personal_cooldown_applies_to_news_and_clues(self):
+        self.topic.update(clues=True)
+        self.c.execute("UPDATE switches SET enabled=1 WHERE code='ai'")
+        self.pref["topics"]["ai"].update(enabled=True, any=[])
+        old = s.put(self.c, dict(type="ai", title="Robotics news"), 0, "manual")
+        clue = s.put(self.c, dict(topic="paper", type="clue", title="SiC news"), 0, "manual")
+        other = s.put(self.c, dict(type="ai", title="Open source news"), 0, "manual")
+        editions.record(self.c, 1, "daily", s.now() - dt.timedelta(days=1),
+                        [s.require_doc(self.c, 1, doc) for doc in (old, clue)], "web")
+        self.check([other])
 
     def test_mixed_sources_keep_relevance_when_the_pool_is_small(self):
         target = self.add("SiC thermal boundary conductance")

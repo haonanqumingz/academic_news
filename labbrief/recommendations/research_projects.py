@@ -42,10 +42,12 @@ class Groups:
     """Partition the current snapshot without copying labels or marks into shared records."""
 
     def __init__(self, c, items):
-        self.projects = [dict(id=r["id"], name=r["name"], terms=json.loads(r["terms"]))
-                         for r in c.execute("SELECT * FROM research_projects ORDER BY id")]
+        rows = c.execute("SELECT * FROM research_projects ORDER BY id").fetchall()
+        self.weights = {r["id"]: r["weight"] for r in rows if r["weight"] != 1}
+        self.projects = [dict(id=r["id"], name=r["name"], terms=json.loads(r["terms"])) for r in rows]
         self.manual = dict(c.execute("SELECT doc,coalesce(project,0) FROM paper_projects"))
         self.by_doc = {}
+        self.related = {}
         self.groups = {0: {}}
         terms = {}
         for p in self.projects:
@@ -55,9 +57,11 @@ class Groups:
         for doc, paper in items.items():
             if not s.reading_paper(paper):
                 continue
-            project = self.manual.get(doc)
-            if project is None:
-                project = self._classify(paper, terms) if terms else 0
+            project = self.manual.get(doc, 0)
+            if doc not in self.manual and terms:
+                project, related = self._classify(paper, terms)
+                if related:
+                    self.related[doc] = related
             self.by_doc[doc] = project
             self.groups[project][doc] = paper
         for p in self.projects:
@@ -65,13 +69,20 @@ class Groups:
 
     @staticmethod
     def _classify(paper, terms):
+        hits, strong = semantic.project_evidence(paper, terms)
         counts = {}
-        for word in semantic.match_terms(paper, terms):
+        for word in hits:
             for project in terms[word]:
                 counts[project] = counts.get(project, 0) + 1
         best = max(counts.values(), default=0)
         leaders = [key for key, count in counts.items() if count == best]
-        return leaders[0] if len(leaders) == 1 else 0
+        primary = leaders[0] if len(leaders) == 1 else 0
+        # Each direction needs independent evidence. A shared keyword in several
+        # projects cannot create multiple votes, nor can an inferred link break ties.
+        distinct = {pid for word in strong if len(terms[word]) == 1 for pid in terms[word]}
+        if len(distinct) < 2 or (primary and primary not in distinct):
+            return primary, []
+        return primary, sorted(distinct - {primary})
 
     def subset(self, project):
         if project not in self.groups:

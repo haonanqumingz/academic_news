@@ -23,7 +23,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator
 import labris
 import mobile_push
 from labbrief import editions, llm, store as s
-from labbrief.feeds import websearch, wechrss, wxfeeds
+from labbrief.feeds import public_wechat, websearch, wechat_articles, wechrss, wx_directory, wxfeeds
 from labbrief.feeds.sources import SOURCES, resolve
 from labbrief.notifications import interaction, wecom
 from labbrief.papers import paper_actions, reading_notes
@@ -340,7 +340,7 @@ def dashboard(u=Depends(user)):
         today = s.now().date().isoformat()
         current = None
         if editions.recorded(c, uid, today, "daily"):
-            current = editions.read(c, uid, today, "daily", docs)
+            current = mobile_push.desktop_edition(c, uid, today, "daily", docs)
         logs = [
             dict(r)
             for r in c.execute(
@@ -371,9 +371,11 @@ def dashboard(u=Depends(user)):
                 and i["id"] not in checked_imgs
             )
             for i in [*mine, *today_docs]
+            if not (s.PERSONAL and editor.wechat_post(i))
         )
         if needs_enrich:
             editor.trigger_enrich_user(uid, extra_ids=[i["id"] for i in today_docs])
+        names, providers, _ = wx_directory.directory() if s.PERSONAL else (wxfeeds.catalog(), {}, {})
         view = {
             "user": u,
             "demo": s.DEMO,
@@ -382,7 +384,7 @@ def dashboard(u=Depends(user)):
             "time": s.stamp(),
             "items": list(docs.values()),
             "wechat": {
-                "catalog": wxfeeds.catalog(),
+                "catalog": names,
                 "subscriptions": wxfeeds.subscriptions(c, uid),
                 "pending": wxfeeds.pending(c, uid) if wechrss.enabled() else [],
                 "wechrss": wechrss.status(uid),
@@ -430,12 +432,20 @@ def dashboard(u=Depends(user)):
             "previewMode": os.getenv("LAB_TEAM_PREVIEW") == "1",
         }
         if s.PERSONAL:
+            view["wechat"]["builtins"] = wxfeeds.builtins(active)
+            view["wechat"]["providers"] = providers
             if ranking.groups is not None:
                 groups = ranking.groups
                 view["projects"] = groups.projects
                 view["recommendations"] = dict(semantic=ranking.use_semantic, explore=ranking.explore)
                 for doc, project in groups.by_doc.items():
-                    docs[doc].update(projectId=project, projectManual=doc in groups.manual)
+                    docs[doc].update(projectId=project, projectManual=doc in groups.manual,
+                                     relatedProjects=groups.related.get(doc, []))
+            collected = {row[0] for row in c.execute(
+                "SELECT doc FROM evidence WHERE owner=? AND source IN ('ris','resolved',?)",
+                (uid, f"manual:{uid}"),
+            )}
+            editor.mark_library(docs, user_rules, active, collected, ranking)
             for doc, (_, labels) in ranking.zotero.items():
                 docs[doc]["learning"] = labels
             for doc, (bonus, labels) in ranking.feedback.items():
@@ -514,6 +524,9 @@ class FeedAction(Form):
 
 @app.post("/api/wechat/catalog")
 def refresh_catalog(u=Depends(user)):
+    if s.PERSONAL:
+        failed = wx_directory.refresh()
+        return {"count": len(wx_directory.directory()[0]), "failed": failed}
     return {"count": len(wxfeeds.catalog(update=True))}
 
 
@@ -526,6 +539,45 @@ def mark_ad(doc: int, hide: bool, u=Depends(user)):
     return {"ok": True}
 
 
+def personal_user(u=Depends(user)):
+    if not s.PERSONAL:
+        raise HTTPException(403, "此功能仅在个人版提供")
+    return u
+
+
+def reading_owner(u=Depends(personal_user)):
+    if u["id"] != 1:
+        raise HTTPException(403, "仅限本机个人账户使用。")
+    return u
+
+
+class ArticleLink(Form):
+    link: str = Field(min_length=1, max_length=4096)
+
+
+class ArticleBookmark(ArticleLink):
+    title: str = Field(default="", max_length=700)
+
+
+class PublicRSS(Form):
+    url: str = Field(min_length=1, max_length=2048)
+
+
+@app.post("/api/wechat/rss")
+def subscribe_public_rss(form: PublicRSS, u=Depends(reading_owner)):
+    return public_wechat.subscribe(form.url)
+
+
+@app.post("/api/wechat/resolve")
+def resolve_wechat(form: ArticleLink, u=Depends(reading_owner)):
+    return wechat_articles.resolve(form.link)
+
+
+@app.post("/api/wechat/bookmark")
+def bookmark_wechat(form: ArticleBookmark, u=Depends(reading_owner)):
+    return wechat_articles.bookmark(form.link, form.title)
+
+
 @app.post("/api/wechat/{action}")
 def manage_feed(action: str, form: FeedAction, u=Depends(user)):
     return wxfeeds.change(u["id"], form.feed, action, form.topic)
@@ -534,7 +586,7 @@ def manage_feed(action: str, form: FeedAction, u=Depends(user)):
 @app.get("/api/edition/{kind}/{period}")
 def edition(kind: str, period: str, group: bool = False, u=Depends(user)):
     with s.db() as c:
-        return editions.read(c, audience(u, group), period, kind)
+        return mobile_push.desktop_edition(c, audience(u, group), period, kind)
 
 
 @app.post("/api/rules")
@@ -569,9 +621,13 @@ def run_curation(u=Depends(user)):
     editor.enrich_user(uid, limit=15, force_curate=False)
     today = s.now().date().isoformat()
     with s.db() as c:
+        c.execute("BEGIN IMMEDIATE")
         docs = s.visible(c, uid)
         items = editor.selection(c, uid, items=docs)[0]
         if editions.recorded(c, uid, today, "daily"):
+            if s.PERSONAL:
+                # Keep the first delivery time, feedback attribution and cooldown intact.
+                return {"ok": True, "count": len(items), "previewIds": [item["id"] for item in items]}
             rows = []
             for item in items:
                 entry = {k: item[k] for k in editions.FIELDS if k in item}
@@ -860,10 +916,12 @@ def interact(doc: int, action: str, u=Depends(user), clear_rating: int | None = 
     return {"ok": True}
 
 
-def personal_user(u=Depends(user)):
-    if not s.PERSONAL:
-        raise HTTPException(403, "此功能仅在个人版提供")
-    return u
+@app.post("/api/edition/daily/{period}/translate")
+def translate_daily(period: str, u=Depends(personal_user)):
+    if u["id"] != 1:
+        raise HTTPException(403, "仅限本人晨报")
+    mobile_push.translate_edition(period)
+    return edition("daily", period, False, u)
 
 
 class PaperRating(Form):
@@ -972,13 +1030,9 @@ class NoteDirectory(Form):
 class MobileConfig(Form):
     sendkey: str = Field(default="", max_length=256)
     enabled: StrictBool
-    format: Literal["links", "digest", "review"] = "links"
-
-
-def reading_owner(u=Depends(personal_user)):
-    if u["id"] != 1:
-        raise HTTPException(403, "仅限本机个人账户使用科研洞察。")
-    return u
+    format: Literal["links", "digest", "review", "deepseek"] = "links"
+    wechatPosts: StrictBool = False
+    wechatSubscriptions: StrictBool = False
 
 
 @app.get("/api/reading/insights")
@@ -1239,7 +1293,7 @@ def learning_clear(u=Depends(personal_user)):
 
 @app.post("/api/mobile/config")
 def mobile_config(form: MobileConfig, u=Depends(personal_user)):
-    return mobile_push.configure(form.sendkey, form.enabled, form.format)
+    return mobile_push.configure(form.sendkey, form.enabled, form.format, form.wechatPosts, form.wechatSubscriptions)
 
 
 @app.post("/api/mobile/clear")

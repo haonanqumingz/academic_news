@@ -303,6 +303,7 @@ def chat(
     *,
     timeout: float = 60.0,
     fast: bool = False,
+    guide: bool = False,
 ) -> str:
     base_url = _validate_url(cfg.get("baseUrl", ""))
     model = str(cfg.get("model") or "").strip()
@@ -343,7 +344,7 @@ def chat(
         headers["anthropic-version"] = "2023-06-01"
         body = {
             "model": model,
-            "max_tokens": 1024,
+            "max_tokens": 8192 if guide else 1024,
             "system": system_prompt,
             "messages": [{"role": "user", "content": user_content}],
         }
@@ -421,7 +422,7 @@ def chat(
     text = re.sub(r"<think>[\s\S]*?</think>", "", text, flags=re.I).strip()
     if not text:
         raise ValueError("模型返回空结果")
-    return text[:4000]
+    return text[:24000 if guide else 4000]
 
 
 def test_connection(uid: int) -> dict[str, Any]:

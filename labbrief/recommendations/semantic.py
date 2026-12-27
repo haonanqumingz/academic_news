@@ -11,7 +11,7 @@ from labbrief.store import reading_paper
 from labbrief.zotero import zotero_learning as learning
 
 
-# Only equivalent spellings may expand project keywords. Keep related physical
+# Only equivalent spellings may expand keywords. Keep related physical
 # quantities separate, in particular thermal conductivity, conductance and resistance.
 _ALIASES = {
     "界面热导": "热边界热导|thermal boundary conductance|"
@@ -21,10 +21,12 @@ _ALIASES = {
     "界面热输运": "界面热传输|界面传热|interfacial thermal transport|interfacial heat transport|"
                "interface thermal transport|heat transfer across interfaces",
     "声子透射": "声子传输系数|声子透过率|phonon transmission|phonon transmittance",
+    "声子输运": "phonon transport",
     "声子散射": "phonon scattering",
     "热导率": "导热系数|thermal conductivity",
     "机器学习势": "机器学习原子间势|机器学习力场|mlip|mlips|mlff|mlffs|machine learning potential|"
-                 "machine learning potentials|machine learning interatomic potential|"
+                 "machine learning potentials|machine learned potential|machine learned potentials|"
+                 "machine learning interatomic potential|"
                  "machine learning interatomic potentials|machine learned interatomic potential|"
                  "machine learned interatomic potentials|machine learning force field|machine learning force fields",
     "神经演化势": "神经进化势|nep|neuroevolution potential|neuroevolution potentials|"
@@ -32,9 +34,18 @@ _ALIASES = {
     "器件自热": "自热效应|自热|self heating|selfheating",
     "电热耦合": "电热模拟|电热仿真|electrothermal|electro thermal",
     "TCAD": "technology computer aided design",
+    "MOSFET": "mosfets",
+    "SOI MOSFET": "soi mosfets|silicon on insulator mosfet|silicon on insulator mosfets",
+    "LDMOS": "ldmosfet|ldmosfets",
+    "HEMT": "hemts|high electron mobility transistor|high electron mobility transistors|高电子迁移率晶体管",
     "分子动力学": "molecular dynamics",
+    "第一性原理": "first principles",
     "密度泛函理论": "密度泛函|dft|density functional theory",
     "碳化硅": "sic|silicon carbide",
+    "Si on SiC": "silicon on silicon carbide|silicon on sic|si on silicon carbide",
+    "SiC 界面": "sic界面|碳化硅界面|碳化硅 界面|sic interface|sic interfaces|"
+                "silicon carbide interface|silicon carbide interfaces",
+    "interface": "interfaces",
     "二氧化硅": "sio2|silicon dioxide",
     "绝缘体上硅": "soi|silicon on insulator",
     "声子": "phonon|phonons",
@@ -42,7 +53,7 @@ _ALIASES = {
 }
 _FORMS = {group: (group.casefold(), *aliases.split("|")) for group, aliases in _ALIASES.items()}
 _CONCEPT = {word: group for group, forms in _FORMS.items() for word in forms}
-_BROAD = {"碳化硅", "二氧化硅", "绝缘体上硅", "声子", "热输运"}
+_BROAD = {"碳化硅", "二氧化硅", "绝缘体上硅", "声子", "热输运", "MOSFET", "LDMOS", "第一性原理", "interface"}
 _RELATED = (
     {"界面热导", "界面热阻", "界面热输运", "声子透射"},
     {"声子散射", "声子透射"},
@@ -80,33 +91,133 @@ def _pattern(word):
     return re.compile(left + re.escape(word) + right)
 
 
-def _found(word, text):
+def _found(word, text, context=None):
     if word not in text:
         return False
-    if word == "nep" and "noise equivalent power" in text:
+    if word == "nep" and "noise equivalent power" in (context or text):
         return False
-    if word == "tbc" and "thermal barrier coating" in text:
+    if word == "tbc" and "thermal barrier coating" in (context or text):
         return False
     return _pattern(word).search(text) is not None
 
 
+def _matches(key, text, context=None):
+    forms = _FORMS.get(key, (key,))
+    if key == "thermal conduct":
+        # A stem in the default subscription. Keep its two targets distinct.
+        forms = (key, "thermal conductance", "thermal conductivity")
+    return bool(key) and any(_found(form, text, context) for form in forms)
+
+
 def _matched(text, terms):
-    hits = []
-    for raw in terms:
-        key = term_key(raw)
-        if key and any(_found(form, text) for form in _FORMS.get(key, (key,))):
-            hits.append(raw)
-    return hits
+    return [raw for raw in terms if _matches(term_key(raw), text)]
+
+
+def _source_tags(obj):
+    raw = (obj.get("title") or "") + " " + (obj.get("excerpt") or "")
+    return [_normalize(t) for t in obj.get("tags") or [] if t not in TAGS or not re.search(TAGS[t], raw, re.I)]
 
 
 def match_terms(obj, terms):
     """Use source metadata, without broad feed tags inferred from unverified snippets."""
     if not terms or not reading_paper(obj):
         return []
-    title = obj.get("title") or ""
-    raw = title + " " + (obj.get("excerpt") or "")
-    tags = [_normalize(t) for t in obj.get("tags") or [] if t not in TAGS or not re.search(TAGS[t], raw, re.I)]
-    return _matched("\n".join((_normalize(title), *tags, _abstract(obj))), terms)
+    return _matched("\n".join((_normalize(obj.get("title")), *_source_tags(obj), _abstract(obj))), terms)
+
+
+def project_evidence(obj, terms):
+    """Separate exact classification hits from evidence for secondary topics."""
+    hits = set(match_terms(obj, terms))
+    strong = hits - _BROAD
+    if not hits:
+        return hits, strong
+    text = _normalize(obj.get("title")) + "\n" + _abstract(obj)
+    # A broad phonon keyword needs a specific process to support a second direction.
+    if "声子" in hits and any(_matches(k, text) for k in ("声子输运", "声子透射", "声子散射")):
+        strong.add("声子")
+    # Localized heating can be external. It is relevant to device self-heating,
+    # but never treat the two as synonyms for subscriptions or primary assignment.
+    if "器件自热" in terms and "器件自热" not in hits:
+        heating = ("localized heating", "localised heating", "局部加热", "局域加热", "局部发热", "局域发热")
+        devices = ("HEMT", "MOSFET", "LDMOS", "transistor", "transistors", "晶体管")
+        for sentence in re.split(r"[.!?。\n]", text):
+            if any(_matches(k, sentence) for k in heating) and any(_matches(k, sentence) for k in devices):
+                strong.add("器件自热")
+                break
+    return hits, strong
+
+
+_POST_TERMS = {
+    "thermal management of power devices": ("功率器件热管理", "功率器件散热", "功率器件封装热沉",
+                                            "功率器件热阻", "高功率电子热管理", "芯片散热"),
+    "power mosfet": ("功率mosfet", "功率 mosfet", "功率场效应晶体管"),
+    "junction temperature": ("结温",),
+    "device self heating": ("器件自热", "芯片自热"),
+    "time domain thermoreflectance": ("时域热反射", "时域热反射法"),
+    "phonon dispersion": ("声子色散",),
+    "phonon lifetime": ("声子寿命",),
+    "lattice thermal conductivity": ("晶格热导率", "晶格热导系数"),
+    "phonon thermal conductivity": ("声子热导率",),
+    "lattice dynamics": ("晶格动力学",),
+    "anharmonic force constants": ("非谐力常数",),
+    "nonequilibrium molecular dynamics": ("非平衡分子动力学",),
+    "thermal conductivity prediction": ("热导率预测", "预测热导率"),
+    "phonon bridge": ("声子桥",),
+    "si/sic": ("硅/碳化硅",),
+}
+
+
+def post_term(word):
+    key = term_key(word)
+    if key in _POST_TERMS:
+        return _POST_TERMS[key][0]
+    return key if re.search("[一-鿿]", key) else word
+
+
+def subscription_scores(obj, terms):
+    """Match published titles and text, keeping weak paper metadata literal."""
+    if not terms:
+        return {}
+    title = _normalize(obj.get("title"))
+    if obj.get("wx") and obj.get("type") == "clue":
+        excerpt = _normalize(obj.get("excerpt"))
+        context = title + "\n" + excerpt
+        scores = {}
+        for raw in terms:
+            key = term_key(raw)
+            for text, score in ((title, 2), (excerpt, 1)):
+                if _matches(key, text, context) or any(
+                    _found(word, text, context) for word in _POST_TERMS.get(key, ())
+                ):
+                    scores[raw] = score
+                    break
+        return scores
+    abstract = _abstract(obj)
+    content = "\n".join((*_source_tags(obj), abstract))
+    context = title + "\n" + content
+    snippet = "" if abstract else _normalize(obj.get("excerpt"))
+    # Keep literal feed categories (e.g. DFT tagged 第一性原理), without letting
+    # a generated tag undo disambiguation or supply an alias for a snippet.
+    tags = set(obj.get("tags") or ()) & TAGS.keys()
+    if snippet:
+        tags = {t for t in tags if re.search(TAGS[t], obj.get("title") or "", re.I)}
+    if "noise equivalent power" in context:
+        tags.discard("机器学习势")
+    snippet_context = context + "\n" + snippet if snippet else context
+    metadata = "\n".join(_normalize(obj.get(k)) for k in ("summary", "journal", "authors"))
+    scores = {}
+    for raw in terms:
+        word = _normalize(raw)
+        if not word:
+            continue
+        key = _CONCEPT.get(word, word)
+        if _matches(key, title, context):
+            scores[raw] = 2
+        elif _matches(key, content, context) or _found(word, snippet, snippet_context) or word in tags:
+            scores[raw] = 1
+        elif _found(word, metadata):
+            scores[raw] = 0
+    return scores
 
 
 def title_topics(title, terms):

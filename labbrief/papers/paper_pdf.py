@@ -83,7 +83,7 @@ def _fetch(url, stream):
             url, timeout=(6, 12), stream=True, allow_redirects=False,
             auth=lambda req: req,  # No .netrc credentials or browser session.
             headers={"Accept": "application/pdf", "Accept-Encoding": "identity",
-                     "User-Agent": "LabBrief/0.11 (research journal reader)"},
+                     "User-Agent": "LabBrief/1.0 (research journal reader)"},
         ) as response:
             if response.status_code != 200:
                 raise ValueError(f"下载未完成（HTTP {response.status_code}）。" + _BROWSER)

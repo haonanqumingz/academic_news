@@ -18,6 +18,8 @@ import win32con
 import win32event
 import winerror
 
+from labbrief import __version__
+
 TITLE = "研讯 · Lab Brief"
 ICON = Path(__file__).parent / "packaging" / "windows" / "LabBrief.ico"
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
@@ -171,7 +173,7 @@ def desktop(url, home, activation):
 
         form.Icon = Icon(str(ICON))
         tray.Icon = form.Icon
-        tray.Text = "研讯 · 个人版 0.11.0"
+        tray.Text = f"研讯 · 个人版 {__version__}"
         tray.DoubleClick += show
         for label, handler in (("打开研讯", show), ("打开数据目录", open_data)):
             item = menu.Items.Add(label)
@@ -197,11 +199,14 @@ def desktop(url, home, activation):
 
 
 def main():
+    if "--scheduled" in sys.argv and not autorun():
+        return
     home = Path(os.environ["LOCALAPPDATA"]) / "LabBrief"
     instance = hashlib.sha256(str(home).lower().encode()).hexdigest()[:20]
     activation = win32event.CreateEvent(None, False, False, "Local\\LabBrief-" + instance)
     if win32api.GetLastError() == winerror.ERROR_ALREADY_EXISTS:
-        win32event.SetEvent(activation)
+        if "--background" not in sys.argv:
+            win32event.SetEvent(activation)
         return
     home.mkdir(parents=True, exist_ok=True)
     logging.basicConfig(

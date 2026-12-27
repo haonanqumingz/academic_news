@@ -71,8 +71,11 @@ function recentFourteenDays(baseIso) {
   return out;
 }
 
+const isDailyPost = (o) => personalMode && o?.wx && o.type === "clue" && o.topic === "paper";
+
 function columnFor(o) {
   if (o.topic === "ai") return "ai";
+  if (isDailyPost(o)) return "wechat";
   const src = String(o.source || "");
   if (src.startsWith("联网检索") || o.wx || o.type === "clue") return "news";
   if (o.preprint || /arxiv/i.test(src) || /^arXiv:/i.test(String(o.journal || ""))) return "arxiv";
@@ -82,9 +85,10 @@ function columnFor(o) {
 function groupIntoColumns(items) {
   const defs = [
     ["journal", personalMode ? "期刊与个人收录" : "顶刊正式发表"],
-    ["news", "高校新闻与公众号"],
+    ["news", personalMode ? "高校新闻与其他线索" : "高校新闻与公众号"],
     ["arxiv", personalMode ? "预印本" : "arXiv 一手前沿"],
     ["ai", "AI 前沿动态"],
+    ["wechat", "公众号精选"],
   ];
   const map = new Map(defs.map(([k, label]) => [k, { key: k, label, items: [] }]));
   for (const o of items) {
@@ -178,6 +182,7 @@ const ext = (url, label = "阅读原文", o) =>
 
 const date = (s) => esc((s || "").slice(0, 16).replace("T", " "));
 const shortDate = (s) => esc((s || "").slice(0, 10));
+const itemDate = (o) => o.date || (personalMode && o.wx ? "日期未标注" : "");
 const checked = (v) => (v ? "checked" : "");
 const toggle = (key, label, on, aria = "") =>
   `<label class="toggle"><input type="checkbox" data-toggle="${key}" ${checked(on)}${aria ? ` aria-label="${esc(aria)}"` : ""}>${label ? `<span>${esc(label)}</span>` : ""}</label>`;
@@ -357,6 +362,7 @@ async function go(pageName, state = "all") {
   window.scrollTo({ top: 0, behavior: "instant" });
   if (view === "week") weekData = await api("week");
   draw();
+  if (view === "home") setTimeout(refreshMorning, 0);
 }
 
 function searchLibrary(value) {
@@ -477,6 +483,7 @@ function draw() {
               ${icon("upload")}
               <span class="desk-only">分享</span>
             </button>`}
+            ${personalMode && db.wechat ? btn("wxQuick", "添加公众号", "wechat", "btn ghost compact-btn wx-quick") : ""}
             ${db.modules.manual ? btn("submit", "收录", "plus", "btn primary compact-btn") : ""}
             ${personalMode ? "" : `
             <button type="button" class="member-btn" data-act="account" title="${esc(db.user.name)} · 账号设置">
@@ -593,12 +600,12 @@ function projectPicker() {
 }
 
 function inReadingTab(o, action) {
-  if (action === "all") return !o.blocked && !o.archivedFeed;
+  if (action === "all") return !o.blocked && !o.archivedFeed && (!!term || o.libraryMatch === true);
   return !!o.activity[action] && (action === "save" || isPaper(o));
 }
 
 function readingTabs(items) {
-  return `<div class="subnav-bar reading-tabs" role="group" aria-label="按阅读状态筛选">${Object.entries({ all: "全部", ...markLabels })
+  return `<div class="subnav-bar reading-tabs" role="group" aria-label="按阅读状态筛选">${Object.entries({ all: term ? "检索结果" : "相关", ...markLabels })
     .filter(([action]) => action !== "save" || db.modules.favorites)
     .map(([action, label]) => `<button type="button" class="subtab ${readingTab === action ? "active" : ""}" data-act="readingTab:${action}" aria-pressed="${readingTab === action}">${label} <span class="mono-num">${items.filter((o) => inReadingTab(o, action)).length}</span></button>`)
     .join("")}</div>`;
@@ -941,6 +948,7 @@ function page() {
   }
   if (view === "wechat" && db.wechat) {
     el.innerHTML = wechatPage();
+    if (personalMode) mountWxFinder(el.querySelector(".wx-finder"));
     return;
   }
   if (view === "prefs") {
@@ -1024,7 +1032,7 @@ function page() {
             return {
               ...live,
               ...row,
-              headline: live.headline || row.headline || "",
+              headline: (personalMode && row.guide?.heading) || live.headline || row.headline || "",
               summary: live.summary || row.summary || "",
               image: live.image || row.image || "",
               generated: live.generated || row.generated || false,
@@ -1058,16 +1066,22 @@ function page() {
   } else if (term || !["saved", "shared"].includes(view)) {
     a = a.filter((x) => !x.blocked && !x.archivedFeed);
   }
-  if (term || ["library", "shared", "saved"].includes(view)) {
+  if (library && !readingList && !term) {
+    a.sort((x, y) => x.libraryRank - y.libraryRank);
+  } else if (term || ["library", "shared", "saved"].includes(view)) {
     const prop = readingList ? readingTab : view === "saved" ? "save" : view === "shared" ? "share" : "";
-    a = [...a].sort((x, y) => (y.activity[prop] || y.date).localeCompare(x.activity[prop] || x.date));
+    a = [...a].sort((x, y) => (y.activity[prop] || y.date || "").localeCompare(x.activity[prop] || x.date || ""));
   }
 
   const isHome = view === "home" && !term,
     group = view === "group" && !term;
   // Respect today's live choices without modifying the stored edition or past issues.
   const todayView = isHome && personalMode && !activeEdition;
-  const visibleToday = (row) => !todayView || !get(row.id)?.activity.dismiss;
+  const visibleToday = (row) => {
+    if (!todayView) return true;
+    const live = get(row.id);
+    return !live?.activity.dismiss && !(isDailyPost(live) && (live.blocked || live.archivedFeed || live.wxMatch === false));
+  };
   if (todayView) a = a.filter(visibleToday);
 
   const list = a.filter(
@@ -1093,7 +1107,7 @@ function page() {
         : group
           ? "由课题组独立设置，仅显示公共来源。"
           : view === "library"
-            ? personalMode ? "" : `共 ${a.length} 条记录，包含个人收录与课题组公开内容。`
+            ? personalMode ? (readingList ? "" : "按科研兴趣和时效排序，保留我的阅读记录。搜索可查找其他文献。") : `共 ${a.length} 条记录，包含个人收录与课题组公开内容。`
             : view === "saved"
               ? "仅本人可见的个人阅读清单。"
               : "你向课题组公开分享过的文献与资讯。",
@@ -1118,7 +1132,8 @@ function page() {
         : "";
     const posterBtn =
       !viewingHistory && a.length ? btn("savePoster:mine", "保存长图", "down", "btn ghost compact-btn") : "";
-    const issueTools = readingCheckButton(list.length) + curateBtn + posterBtn +
+    const issueTools = (personalMode && issue && !viewingHistory ? tools : "") +
+      readingCheckButton(list.length) + curateBtn + posterBtn +
       (personalMode && !viewingHistory && list.length ? btn("zoomCover:cover", "查看封面", "paper", "btn ghost") : "");
     const fourteen = recentFourteenDays(todayIso);
     const datePopover = dateMenuOpen
@@ -1152,6 +1167,7 @@ function page() {
         ${personalMode ? "" : `<p class="edition-kicker">第 ${issueNum} 期 · 晨间版${enrichNote}</p>`}
         <h1 id="editionTitle">${personalMode ? issue ? "第 " + issueNum + " 期晨报" : "订阅预览" : "研讯早报"}</h1>
         ${personalMode ? `<span class="edition-meta">${a.length} 条${issue?.created ? " · " + esc(issue.created.slice(11, 16)) + " 更新" : ""}${enrichNote}</span>` : ""}
+        ${personalMode ? guideControl(issue) : ""}
       </div>
       <div class="edition-side">
         <div class="edition-controls">
@@ -1290,7 +1306,8 @@ function page() {
                     const tocRows = col.items
                       .map((o) => {
                         const n = orderedList.indexOf(o) + 1;
-                        return `<li><button type="button" class="magazine-toc-btn ${n === 1 ? "active" : ""}" data-toc-id="${o.id}" data-act="scrollItem:${o.id}"><span>${String(n).padStart(2, "0")}</span>${esc((o.headline || o.title).slice(0, 24))}</button></li>`;
+                        const title = isDailyPost(o) ? o.title : o.headline || o.title;
+                        return `<li><button type="button" class="magazine-toc-btn ${n === 1 ? "active" : ""}" data-toc-id="${o.id}" data-act="scrollItem:${o.id}"><span>${String(n).padStart(2, "0")}</span>${esc(title.slice(0, 24))}</button></li>`;
                       })
                       .join("");
                     return `<div class="toc-group"><p class="toc-group-label">${String(ci + 1).padStart(2, "0")} ${esc(col.label)}</p><ol class="magazine-toc-list">${tocRows}</ol></div>`;
@@ -1309,8 +1326,8 @@ function page() {
                       return magazineArticle(o, globalIdx);
                     })
                     .join("");
-                  return `<section class="brief-section">
-                    ${personalMode && columns.length === 1 ? "" : `<header class="section-head">
+                  return `<section class="brief-section" data-column="${col.key}">
+                    ${personalMode && columns.length === 1 && col.key !== "wechat" ? "" : `<header class="section-head">
                       <span class="section-num">${String(ci + 1).padStart(2, "0")}</span>
                       <h2 class="section-name">${esc(col.label)}</h2>
                       <span class="section-count">${col.items.length} 条</span>
@@ -1361,8 +1378,10 @@ function page() {
               ? ""
               : library && projectFilter !== ""
                 ? btn("showAllProjects", "查看全部项目", "", "btn ghost")
-              : personalMode && view === "library" && !db.items.length
+              : library && !db.items.length
                 ? btn("go:home", "开始追踪", "arrow", "btn primary")
+                : library && !readingList && topic === "all" && feedMode === "all"
+                ? btn("go:prefs", "调整论文关注词", "prefs", "btn ghost")
                 : btn(
                   "go:library",
                   personalMode ? "浏览文献库" : "浏览全部资讯",
@@ -1480,14 +1499,74 @@ function setupMagazineSpy() {
 }
 
 function summaryButton(o, group = false) {
-  if (personalMode && !db.llm?.configured) return "";
+  if (isDailyPost(o) || (personalMode && !db.llm?.configured)) return "";
   const canAi =
     (o.excerpt && (o.type !== "paper" || o.evidence === "论文摘要")) || (o.type === "paper" && o.doi);
   return canAi ? btn("aiSummary:" + o.id + ":" + (group ? 1 : 0), o.generated ? "重新解读" : "AI 解读", "star", "text-link") : "";
 }
 
+function guideSource(guide) {
+  if (guide?.method || guide?.innovation || guide?.relevance || guide?.abstract_zh) return "AI 导读 · 依据摘要";
+  return guide?.heading ? "AI 译题" : "";
+}
+
+function guideContent(guide, o, prose = "detail") {
+  if (!guide) return "";
+  const points = [["主要研究", guide.method], ["创新点", guide.innovation], ["参考价值", guide.relevance]]
+    .filter(([, text]) => text)
+    .map(([label, text]) => `<p class="${prose}"><strong>${label}</strong>${esc(text)}</p>`)
+    .join("");
+  if (!points && !guide.abstract_zh) return "";
+  const fold = (label, text) => text
+    ? `<details><summary>${label}</summary><p class="${prose}">${esc(text)}</p></details>` : "";
+  // The archived excerpt may be shorter than the public source used for translation.
+  const original = guide.original;
+  return `<div class="daily-guide">
+    ${points}
+    ${fold(guide.abstract_excerpt ? "中文摘要（节选）" : "中文摘要", guide.abstract_zh)}
+    ${original ? fold("摘要原文", original) : fold("原始摘录", o.excerpt)}
+    ${o.generated && o.summary !== o.excerpt ? fold("单篇 AI 解读", o.summary) : ""}
+  </div>`;
+}
+
+function postExcerpt(o) {
+  const text = (o.excerpt || "").trim();
+  if (!text || text === o.title) return "";
+  // Public feeds often stop mid-word at 100 characters.
+  if (text.length <= 180 && /[。！？.!?…][”」’）)]?$/.test(text)) return text;
+  const snippet = Array.from(text).slice(0, 180).join("").trimEnd();
+  const sentence = snippet.match(/^([\s\S]{30,}[。！？][”」’）]?)/);
+  return sentence ? sentence[1] : snippet + "…";
+}
+
+function dailyPost(o, idx) {
+  const compact = idx === undefined;
+  const excerpt = postExcerpt(o);
+  const datePrefix = o.date && (o.index_url || o.evidence?.includes("转载")) ? "索引日期 " : "";
+  const title = get(o.id)
+    ? `<button type="button" title="查看推文详情" class="titlebtn ${compact ? "entry-title-btn" : "mag-title-btn"}" data-act="detail:${o.id}">${esc(o.title)}</button>`
+    : esc(o.title);
+  return `<article class="daily-post ${compact ? "compact" : "mag-article"}"${compact ? "" : ` id="brief-item-${o.id}"`}>
+    <div class="${compact ? "row wrap fine" : "mag-meta"}">
+      ${compact ? '<span class="marker">公众号精选</span>' : `<span class="mag-num">${String(idx).padStart(2, "0")}</span>`}
+      <span>${esc(o.source)}</span>
+      ${itemDate(o) ? `<span class="sep">·</span><span class="mono-date">${datePrefix}${shortDate(itemDate(o))}</span>` : ""}
+    </div>
+    <h3 class="${compact ? "compact-title" : "mag-title"}">${title}</h3>
+    ${excerpt ? `<p class="${compact ? "sub" : "mag-prose"}">${esc(excerpt)}</p>` : ""}
+    <div class="between wrap${compact ? "" : " mag-foot"}">
+      ${o.reason ? `<small>入选依据　${esc(o.reason)}</small>` : ""}
+      <div class="row wrap">${ext(o.url, "阅读推文", o)}${saveButton(o)}</div>
+    </div>
+  </article>`;
+}
+
 function magazineArticle(o, idx) {
+  if (isDailyPost(o)) return dailyPost(o, idx);
   const showOrig = o.headline && o.title && o.headline.trim() !== o.title.trim();
+  const guide = personalMode && o.guide;
+  const label = guideSource(guide);
+  const content = guideContent(guide, o, "mag-prose");
   return `<article class="mag-article" id="brief-item-${o.id}">
     <div class="mag-meta">
       <span class="mag-num">${String(idx).padStart(2, "0")}</span>
@@ -1495,6 +1574,7 @@ function magazineArticle(o, idx) {
       ${personalMode && isPaper(o) ? "" : rubric(o.topic) + '<span class="sep">·</span>'}
       <span>${esc(o.journal || o.source)}</span>
       ${o.date ? `<span class="sep">·</span><span class="mono-date">${shortDate(o.date)}</span>` : ""}
+      ${label ? `<span class="marker">${label}</span>` : ""}
       ${personalMode ? "" : `<span class="mono-code">${esc(o.code)}</span>`}
     </div>
     <h2 class="mag-title">${personalMode ? `<button type="button" title="查看详情" class="titlebtn mag-title-btn" data-act="detail:${o.id}">${esc(o.headline || o.title)}</button>` : esc(o.headline || o.title)}</h2>
@@ -1505,10 +1585,10 @@ function magazineArticle(o, idx) {
         : ""
     }
     <div class="mag-body">
-      ${renderSummary(o.summary || o.excerpt || "暂无摘要。请通过原文核实研究结论。", "mag-prose")}
+      ${content || renderSummary(o.summary || o.excerpt || "暂无摘要。请通过原文核实研究结论。", "mag-prose")}
     </div>
     ${
-      o.summary && o.excerpt
+      !content && o.summary && o.excerpt
         ? `<details class="mag-fold"><summary>查看原始摘录</summary><p class="fine">${esc(o.excerpt)}</p></details>`
         : ""
     }
@@ -1956,24 +2036,26 @@ function feedbackReason(feedback, title = "阅读反馈") {
 }
 
 function entry(o, g = false) {
-  const kws = (o.actions || o.tags.slice(0, 3)).join(" · ");
+  const post = isDailyPost(o);
+  const kws = view === "library" && !term && readingTab === "all" && o.libraryReason
+    ? "匹配 · " + o.libraryReason : (o.actions || o.tags.slice(0, 3)).join(" · ");
   return `<article class="entry topic-${o.topic}">
     <div class="entry-gutter" aria-hidden="true">
       <span class="entry-code">${esc(o.code)}</span>
-      <span class="entry-date">${shortDate(o.date)}</span>
+      <span class="entry-date">${shortDate(itemDate(o))}</span>
     </div>
     <div class="entry-body">
       <div class="entry-kicker">
-        ${rubric(o.topic)}
-        ${o.type === "clue" ? `<span class="marker warn">线索</span>` : ""}
+        ${post ? '<span class="marker">公众号推文</span>' : rubric(o.topic)}
+        ${o.type === "clue" && !post ? `<span class="marker warn">线索</span>` : ""}
         ${o.private ? `<span class="marker">私有</span>` : ""}
         <span class="entry-source">${esc(o.journal || o.source)}</span>
-        <span class="entry-date-inline">${shortDate(o.date)}</span>
+        <span class="entry-date-inline">${shortDate(itemDate(o))}</span>
       </div>
       <div class="entry-main-row">
         <div class="entry-text-col">
-          <h2 class="entry-title"><button type="button" class="titlebtn entry-title-btn" data-act="${(g ? "gdetail:" : "detail:") + o.id}">${esc(o.headline || o.title)}</button></h2>
-          ${o.summary || o.excerpt ? renderSummary(o.summary || o.excerpt, "entry-summary") : ""}
+          <h2 class="entry-title"><button type="button" class="titlebtn entry-title-btn" data-act="${(g ? "gdetail:" : "detail:") + o.id}">${esc(post ? o.title : o.headline || o.title)}</button></h2>
+          ${renderSummary(post ? postExcerpt(o) : o.summary || o.excerpt, "entry-summary")}
         </div>
         ${
           o.image && !isPdfUrl(o.image)
@@ -2075,15 +2157,227 @@ function rail(a, g) {
   </aside>`;
 }
 
-function wxChoices(q = "") {
-  const normalize = (v) =>
-    v
-      .normalize("NFKC")
-      .toLowerCase()
-      .replace(/[\s\u200b-\u200f\-_.·]+/gu, "");
+const wxNameKey = (v) =>
+  v.normalize("NFKC").toLowerCase().replace(/[\s\u200b-\u200f\-_.·]+/gu, "");
+
+function wxMatches(query) {
+  const q = wxNameKey(query);
   const entries = Object.entries(db.wechat.catalog).filter(
-    ([key, name]) => normalize(name).includes(normalize(q)) || normalize(key).includes(normalize(q)),
+    ([key, name]) => wxNameKey(name).includes(q) || wxNameKey(key).includes(q),
   );
+  if (!personalMode) return entries;
+  for (const [key, { name }] of Object.entries(db.wechat.builtins || {})) {
+    if (wxNameKey(name).includes(q) && !entries.some(([feed]) => feed === key)) entries.push([key, name]);
+  }
+  for (const { feed, name } of db.wechat.subscriptions) {
+    if (feed.startsWith("rss-") && !db.wechat.catalog[feed] && wxNameKey(name).includes(q)) entries.push([feed, name]);
+  }
+  return entries.sort((a, b) => (wxNameKey(b[1]) === q) - (wxNameKey(a[1]) === q));
+}
+
+const wxArticleLink = (text) =>
+  text.split("://").length === 2 && /https?:\/\/mp\.weixin\.qq\.com\/s(?:\/[\w-]+|\?[^\s]+)/i.test(text);
+
+function wxRssOffer(url) {
+  if (/^https?:\/\/mp\.weixin\.qq\.com(?:\/|$)/i.test(url))
+    return '<p class="sub">请粘贴完整的微信文章链接，或该公众号的公开 RSS/Atom 地址。</p>';
+  // Only a local format check. The server validates the host and its resolved addresses.
+  const host = /^https:\/\/([a-z0-9.-]+\.[a-z]{2,63})(?::443)?(?:\/[\w./~-]*)?$/i.exec(url)?.[1];
+  if (!host || /\.(?:local|localhost|internal|lan|home\.arpa)$/i.test(host) || url.length > 2048)
+    return '<p class="sub">请使用单个公众号的公开 HTTPS 订阅地址，不含登录信息、密钥或查询参数。</p>';
+  return `<div class="wx-result between wrap">
+    <div><strong>${esc(host)}</strong><p class="fine">仅支持单个公众号的公开 RSS 或 Atom 源。点击订阅后读取。</p></div>
+    <button type="button" class="btn primary" data-wx-rss>订阅此 RSS</button>
+  </div>`;
+}
+
+function wxFinder() {
+  return `<div class="wx-finder stack">
+    <input type="search" class="wx-query" aria-label="公众号名称、微信文章链接或公开 RSS/Atom 地址" placeholder="公众号名称、文章链接或 RSS/Atom" autocomplete="off" maxlength="4096">
+    <div class="wx-notice sub" role="status"></div>
+    <div class="wx-matches" aria-live="polite"></div>
+    <div class="wx-article"></div>
+    <div class="between wrap">
+      <span class="fine wx-count"></span>
+      <button type="button" class="text-link" data-wx-refresh>更新目录</button>
+    </div>
+    <p class="fine">按科研关注词自动筛选。微信晨报是否包含手动订阅，可在「订阅设置 → 文献工具」调整。</p>
+  </div>`;
+}
+
+function openWxFinder(link = "") {
+  show("添加公众号", wxFinder(), "WECHAT");
+  const panel = modal.querySelector(".wx-finder");
+  mountWxFinder(panel, link);
+  panel.querySelector(".wx-query").focus();
+}
+
+const wxProvider = (feed) => db.wechat.providers?.[feed] ||
+  (feed.endsWith("-index") ? "公开索引 · 部分收录" : feed.startsWith("rss-") ? "RSS" : "");
+
+function wxResult([feed, name]) {
+  const builtin = db.wechat.builtins?.[feed];
+  const provider = wxProvider(feed);
+  const followed = db.wechat.subscriptions.some((row) => row.feed === feed);
+  const state = builtin ? (builtin.active ? "已内置" : "内置未启用") : followed ? "已订阅" : "";
+  return `<div class="wx-result between">
+    <div><strong>${esc(name)}</strong>${provider ? tag(provider) : ""}</div>
+    ${state ? tag(state, builtin && !builtin.active ? "" : "ok") :
+      `<button type="button" class="btn primary" data-wx-follow="${esc(feed)}" aria-label="订阅${esc(name)}">订阅</button>`}
+  </div>`;
+}
+
+function mountWxFinder(panel, initial = "") {
+  const field = panel.querySelector(".wx-query");
+  const notice = panel.querySelector(".wx-notice");
+  const results = panel.querySelector(".wx-matches");
+  const article = panel.querySelector(".wx-article");
+  const refresh = panel.querySelector("[data-wx-refresh]");
+  let request = 0, delay, resolved, subscribedRss, maxRows = 6, saving = false;
+
+  function showResults() {
+    const catalog = db.wechat.catalog;
+    const feeds = Object.keys(catalog);
+    panel.querySelector(".wx-count").textContent = feeds.some((id) => id !== "ai4mat-index")
+      ? `可搜索 ${feeds.length} 个来源` : "首次使用，请更新公开目录";
+    const query = field.value.trim();
+    const link = wxArticleLink(query);
+    if (!link && /^[\w+.-]+:\/\//.test(query)) {
+      results.innerHTML = subscribedRss ? wxResult([subscribedRss.feed, subscribedRss.name]) : wxRssOffer(query);
+      return;
+    }
+    const name = link ? resolved?.name : query;
+    if ((link && !resolved) || !query) {
+      results.replaceChildren();
+      return;
+    }
+    const rows = resolved?.feed
+      ? [[resolved.feed, name || catalog[resolved.feed]]]
+      : name ? wxMatches(name) : [];
+    const more = rows.length > maxRows
+      ? `<button type="button" class="text-link" data-wx-more>显示更多 · 剩余 ${rows.length - maxRows} 个</button>` : "";
+    const hint = link && !resolved.feed
+      ? `<p class="sub">${name ? `「${esc(name)}」未能唯一匹配` : "未识别出公众号"}。可<button type="button" class="text-link" data-wx-name>按名称搜索</button>、粘贴该号的公开 RSS/Atom 地址订阅，或仅收藏这篇文章。</p>`
+      : !rows.length ? '<p class="sub">目录里没有找到。试试简称或微信文章链接，也可粘贴该号的公开 RSS/Atom 地址订阅。</p>' : "";
+    results.innerHTML = hint + rows.slice(0, maxRows).map(wxResult).join("") + more;
+  }
+
+  function showBookmark() {
+    article.innerHTML = resolved.saved ? `<p class="sub">${esc(resolved.title)} ${tag("这篇文章已收藏", "ok")}</p>` :
+      `<div class="wx-bookmark row wrap">
+        <input aria-label="文章标题（选填）" placeholder="文章标题（选填）" maxlength="700" value="${esc(resolved.title || "")}"${resolved.doc ? " readonly" : ""}>
+        <button type="button" class="btn ghost" data-wx-bookmark>收藏这篇</button>
+      </div>`;
+  }
+
+  function search() {
+    clearTimeout(delay);
+    const current = ++request;
+    const link = field.value;
+    resolved = null;
+    subscribedRss = null;
+    maxRows = 6;
+    article.replaceChildren();
+    notice.textContent = "";
+    showResults();
+    if (!wxArticleLink(link)) return;
+    notice.textContent = "正在识别微信文章…";
+    delay = setTimeout(async () => {
+      if (!panel.isConnected) return;
+      try {
+        const info = await api("wechat/resolve", { link });
+        if (current !== request || !panel.isConnected) return;
+        resolved = info;
+        notice.textContent = "";
+        showResults();
+        showBookmark();
+      } catch (err) {
+        if (current === request) notice.textContent = err.message;
+      }
+    }, 250);
+  }
+
+  field.addEventListener("input", search);
+  panel.addEventListener("click", async (e) => {
+    const button = e.target.closest("button");
+    if (!button || button.disabled || saving) return;
+    if (button.hasAttribute("data-wx-more")) {
+      maxRows += 12;
+      showResults();
+      return;
+    }
+    if (button.hasAttribute("data-wx-name")) {
+      field.value = resolved.name || "";
+      search();
+      field.select();
+      return;
+    }
+    if (button === refresh) {
+      refresh.disabled = true;
+      refresh.textContent = "正在更新…";
+      try {
+        const { failed } = await api("wechat/catalog", {});
+        const { catalog, providers } = (await api("dashboard")).wechat;
+        Object.assign(db.wechat, { catalog, providers });
+        showResults();
+        toast(failed?.length ? `已保留 ${failed.join("、")} 的原目录` : "目录已更新");
+      } catch (err) {
+        toast(err.message);
+      } finally {
+        refresh.textContent = "更新目录";
+        refresh.disabled = false;
+      }
+      return;
+    }
+
+    const feed = button.dataset.wxFollow;
+    const rss = button.hasAttribute("data-wx-rss");
+    if (!feed && !rss && !button.hasAttribute("data-wx-bookmark")) return;
+    saving = true;
+    notice.textContent = "";
+    const label = button.textContent;
+    button.disabled = true;
+    field.readOnly = true;
+    button.textContent = feed || rss ? "订阅中…" : "收藏中…";
+    try {
+      let message;
+      if (feed || rss) {
+        const r = rss
+          ? await api("wechat/rss", { url: field.value.trim() })
+          : await api("wechat/follow", { feed, topic: "paper" });
+        if (rss) subscribedRss = r;
+        message = r.error ? "已订阅，同步失败：" + r.error
+          : `已订阅，已同步 ${r.count} 篇${r.matched == null ? "" : "，符合兴趣 " + r.matched + " 篇"}`;
+      } else {
+        const title = article.querySelector("input").value.trim();
+        await api("wechat/bookmark", { link: resolved.url, title });
+        if (!resolved.doc) resolved.title = title;
+        resolved.saved = true;
+        showBookmark();
+        message = "已加入文献库的「收藏」";
+      }
+      try {
+        await reload();
+        if (panel.isConnected) showResults();
+      } catch {
+        message += "。未能刷新列表，请稍后刷新";
+      }
+      toast(message);
+    } catch (err) {
+      notice.textContent = err.message;
+    } finally {
+      button.disabled = false;
+      saving = false;
+      field.readOnly = false;
+      button.textContent = label;
+    }
+  });
+  field.value = initial;
+  search();
+}
+
+function wxChoices(q = "") {
+  const entries = wxMatches(q);
   return entries.length
     ? entries
         .map(
@@ -2137,12 +2431,12 @@ function wechatPage() {
     count = Object.keys(catalog).length;
   const rows = db.items
     .filter((x) => x.wx && !x.archivedFeed)
-    .sort((a, b) => (b.published || b.date).localeCompare(a.published || a.date));
+    .sort((a, b) => (b.published || b.date || "").localeCompare(a.published || a.date || ""));
   const hidden = rows.filter((x) => x.blocked);
   const showHidden = feedMode === "hidden";
   const showHistory = feedMode === "history";
   const counts = new Map();
-  const recent = rows.filter((x) => {
+  const recent = personalMode ? rows : rows.filter((x) => {
     const count = (counts.get(x.source) || 0) + 1;
     counts.set(x.source, count);
     return count <= 10;
@@ -2151,10 +2445,14 @@ function wechatPage() {
     ? hidden
     : showHistory
       ? rows.filter((x) => !x.blocked)
-      : recent.filter((x) => !x.blocked && (feedMode === "all" || x.wxFeed === feedMode));
+      : recent.filter((x) => !x.blocked && (feedMode === "all" ? !personalMode || x.wxMatch : x.wxFeed === feedMode));
+  const modes = { all: "符合兴趣", history: "全部推文", hidden: "已过滤" };
+  const source = subscriptions.find((x) => x.feed === feedMode)?.name;
   return `<section class="stack settings">
-  ${heading("公众号", !personalMode && db.wechat.wechrss?.enabled ? "扫码登录微信读书后粘贴文章链接，或从下方公开目录选择。" : "从公开目录选择公众号并设置板块。", btn("wxCatalog", "更新目录", "sync", "btn ghost"), "WECHAT")}
-  ${personalMode ? "" : wechrssForm()}
+  ${personalMode ? `${heading("公众号", "", "", "WECHAT")}
+  <div class="sheet stack"><h2>添加公众号</h2>${wxFinder()}</div>` :
+  `${heading("公众号", db.wechat.wechrss?.enabled ? "扫码登录微信读书后粘贴文章链接，或从下方公开目录选择。" : "从公开目录选择公众号并设置板块。", btn("wxCatalog", "更新目录", "sync", "btn ghost"), "WECHAT")}
+  ${wechrssForm()}
   <div class="sheet stack">
     <div class="between wrap"><h2>从公开目录添加</h2><span class="fine">可搜索 ${count} 个来源</span></div>
     ${
@@ -2170,7 +2468,7 @@ function wechatPage() {
         : '<p class="hint">请先点右上角「更新目录」加载可订阅的公众号。</p>'
     }
     <p class="fine">每个公众号每次最多同步最新 10 篇，历史文章和收藏保留。个人晨报仍按板块、关键词、来源和条数筛选。</p>
-  </div>
+  </div>`}
   <div class="sheet">
     <div class="sheet-head between wrap"><h2>我的订阅 · ${subscriptions.length}</h2>${btn("go:prefs", "设置晨报筛选", "arrow", "text-link")}</div>
     ${
@@ -2178,27 +2476,37 @@ function wechatPage() {
         .map(
           (
             x,
-          ) => `<div class="source between wrap"><div>${btn("wxView:" + x.feed, x.name, "", "text-link")}　${rubric(x.topic)}
-       <p class="fine">${x.feed.startsWith("wechrss-") ? "WechRss · " : x.feed === "ai4mat-index" ? "转载索引 · 收录不完整，按转载日期排序 · " : ""}${x.success ? date(x.success) + " 同步 · " + x.count + " 篇" : "尚未同步"} ${esc(x.error || "")}</p></div>
+          ) => `<div class="source between wrap"><div>${btn("wxView:" + x.feed, x.name, "", "text-link")}　${personalMode && wxProvider(x.feed) ? tag(wxProvider(x.feed)) : rubric(x.topic)}
+       <p class="fine">${x.feed.startsWith("wechrss-") ? "WechRss · " : !personalMode && x.feed === "ai4mat-index" ? "转载索引 · 收录不完整，按转载日期排序 · " : ""}${x.success ? date(x.success) + " 同步 · " + x.count + " 篇" : "尚未同步"} ${esc(x.error || "")}</p></div>
        <div class="row wrap">${btn("wxSync:" + x.feed, "同步", "sync", "btn ghost")}${btn("wxRemove:" + x.feed, "取消订阅", "", "text-link")}</div></div>`,
         )
-        .join("") || (personalMode ? '<p class="sub">还没有订阅公众号。</p>' : '<p class="sub">还没有个人订阅。下方也会显示课题组内置的公众号文章。</p>')
+        .join("") || (personalMode ? '<p class="sub">还没有手动订阅的公众号。下方也会显示内置公开账号的文章。</p>' : '<p class="sub">还没有个人订阅。下方也会显示课题组内置的公众号文章。</p>')
     }
   </div>
   <div id="wxPosts" class="sheet stack">
-    <div class="between wrap"><h2>${showHidden ? "已过滤" : showHistory ? "历史文章" : esc(subscriptions.find((x) => x.feed === feedMode)?.name || "最近更新")} · ${posts.length}</h2>
+    ${personalMode ? `<div class="between wrap"><h2>${esc(modes[feedMode] || source || "推文")} · ${posts.length}</h2>
+    <div class="topic-tabs" role="group" aria-label="推文筛选">${Object.entries(modes).map(([key, label]) =>
+      `<button type="button" class="topic-tab ${key === feedMode ? "active" : ""}" data-act="wxView:${key}" aria-pressed="${key === feedMode}">${label}</button>`
+    ).join("")}</div></div>
+    <p class="fine">${showHidden ? "这里保留自动过滤的广告和手动隐藏的推文，可逐篇恢复。" :
+      feedMode === "all" ? "根据标题和公开摘录匹配论文关注词，并沿用必含词、排除词和来源设置。" :
+      "这里也会显示未匹配兴趣的文章。广告和手动隐藏的文章可在「已过滤」中查看。"}</p>`
+    : `<div class="between wrap"><h2>${showHidden ? "已过滤" : showHistory ? "历史文章" : esc(source || "最近更新")} · ${posts.length}</h2>
     <div class="row wrap">${btn("wxView:all", "最近更新", "", "text-link")}${btn("wxView:history", "历史文章", "", "text-link")}${btn("wxView:hidden", "已过滤 " + hidden.length, "", "text-link")}</div></div>
-    <p class="fine">根据标题过滤推广、课程、招聘和会议广告。可手动标记漏掉的广告或恢复误判，操作仅影响自己。</p>
+    <p class="fine">根据标题过滤推广、课程、招聘和会议广告。可手动标记漏掉的广告或恢复误判，操作仅影响自己。</p>`}
     ${
       posts
         .slice(0, limit)
         .map(
           (
             x,
-          ) => `<div class="source wx-post"><div class="row" style="gap:12px;align-items:flex-start">${x.image && !isPdfUrl(x.image) ? `<img class="entry-thumb" style="width:76px;height:54px;flex:0 0 76px;margin-top:2px" src="${esc(x.image)}" alt="" referrerpolicy="no-referrer" loading="lazy" onerror="this.hidden=true">` : ""}<div><p class="fine">${esc(x.source)} · ${x.index_url ? "转载于 " : ""}${shortDate(x.date)} ${esc(x.blocked)} ${x.index_url ? ext(x.index_url, "核对出处") : ""}</p>
-    ${btn("detail:" + x.id, x.headline || x.title, "", "text-link")}</div></div><div class="row wrap">${ext(x.url, "原文")}${btn((showHidden ? "wxRestore:" : "wxHide:") + x.id, showHidden ? "恢复" : "标为广告", "", "text-link")}</div></div>`,
+          ) => `<div class="source wx-post"><div class="row" style="gap:12px;align-items:flex-start">${x.image && !isPdfUrl(x.image) ? `<img class="entry-thumb" style="width:76px;height:54px;flex:0 0 76px;margin-top:2px" src="${esc(x.image)}" alt="" referrerpolicy="no-referrer" loading="lazy" onerror="this.hidden=true">` : ""}<div><p class="fine">${esc(x.source)} · ${x.index_url && x.date ? "索引日期 " : ""}${shortDate(itemDate(x))} ${esc(x.blocked)} ${x.index_url ? ext(x.index_url, "核对出处") : ""}</p>
+    ${btn("detail:" + x.id, x.headline || x.title, "", "text-link")}
+    ${personalMode && !showHidden && x.wxReason ? `<p class="fine">${esc(x.wxReason)}</p>` : ""}</div></div><div class="row wrap">${ext(x.url, "原文")}${btn((showHidden ? "wxRestore:" : "wxHide:") + x.id, showHidden ? "恢复" : personalMode ? "不看这篇" : "标为广告", "", "text-link")}</div></div>`,
         )
-        .join("") || empty("此处暂无文章")
+        .join("") || (personalMode && feedMode === "all"
+          ? empty("暂无符合兴趣的推文", btn("go:prefs", "调整论文关注词", "", "text-link"))
+          : empty("此处暂无文章"))
     }
     ${posts.length > limit ? btn("wxMore", "显示更多", "", "btn ghost") : ""}
   </div></section>`;
@@ -2556,12 +2864,17 @@ function readingToolsForm(notes, returnId) {
       <select id="mobileFormat" aria-describedby="mobileFormatHint">
         <option value="links">原题与链接</option>
         <option value="digest">本地导读</option>
-        <option value="review">中文解读（使用模型）</option>
+        <option value="deepseek">中文科研导读（DeepSeek 账号）</option>
+        <option value="review">中文导读（已配置的模型 API）</option>
       </select>
     </label>
     <p class="fine" id="mobileFormatHint" aria-live="polite"></p>
     <label class="check-row"><input id="mobileEnabled" type="checkbox"><span>自动推送新生成的当日晨报和当天补报</span></label>
-    <p class="fine">仅推送公开论文。启用后请保持研讯运行。今日晨报生成后可手动推送，手动与自动合计每天最多尝试一次。保存密钥即可测试，测试不占晨报次数。</p>
+    <label class="check-row"><input id="mobileWechatPosts" type="checkbox" aria-describedby="mobileWechatHint"><span>随微信晨报附上公众号精选</span></label>
+    <label class="check-row wechat-subscriptions"><input id="mobileWechatSubscriptions" type="checkbox" aria-describedby="mobileWechatHint mobileWechatPrivacy" disabled><span>包含我订阅的公众号</span></label>
+    <p class="fine" id="mobileWechatHint">需同时开启「论文筛选与来源 → 公众号精选」。只选近 7 天有明确日期、符合科研兴趣的公开推文。内置和手动订阅每天合计最多 2 篇，不足不凑数。</p>
+    <p class="fine" id="mobileWechatPrivacy">随论文仅发送公众号名、标题、日期和微信原文链接，不发 RSS 地址或个人收藏摘录。推文不送模型，取消订阅后不再入选。</p>
+    <p class="fine">请保持研讯运行。连接失败且尚未提交时自动重试，也可手动推送。已提交或结果未知时当天不再重发。测试消息仅验证微信通道。</p>
     <div class="row wrap">
       ${btn("mobileSave", "保存推送设置", "", "btn primary")}
       ${btn("mobileTest", "发送测试消息", "", "btn ghost")}
@@ -2569,6 +2882,7 @@ function readingToolsForm(notes, returnId) {
       ${btn("mobileClear", "清除密钥", "", "text-link")}
     </div>
     <p class="fine" id="mobileLast"></p>
+    <p class="fine" id="mobileModel"></p>
     <p class="fine" id="mobileFeedback" role="status"></p>
   </section>
   ${returnId ? `<div class="modal-foot">${btn("detail:" + Number(returnId), "返回文献详情", "", "text-link")}</div>` : ""}`;
@@ -2579,27 +2893,41 @@ function readingSettings(returnId) {
   const panel = $("#readingTools");
   const active = () => modal.open && panel.isConnected;
   const formatHints = {
-    links: "仅发送论文原题和原文链接。",
+    links: "论文仅展示原题和原文链接。",
     digest: "前 2 篇优先展示，其余列入速览。本机整理作者、期刊、主题和公开摘要的原文摘录，不调用模型。没有摘要时只列题录。",
+    deepseek: "使用本机已登录的 DeepSeek Harness 和 Node.js。每期最多将 5 篇公开论文的题名、摘要和按关注词概括的研究方向发给 DeepSeek Flash，会消耗账号额度。桌面和微信共用中文译题、主要研究、摘要译文、创新点和参考价值。无摘要只译题，模型不可用时改用本地导读。",
     review: (db.llm?.configured ? "" : "暂未配置模型，可在「订阅设置 → 模型解读与联网搜索」中设置。") +
-      "每期最多将 5 篇公开论文的题名和摘要发给选定的模型，可能产生费用。中文解读会随晨报发送到微信。模型不可用时改用本地导读，没有摘要时只列题录。",
+      "每期最多将 5 篇公开论文的题名和摘要发给已配置的模型，可能产生费用。中文导读会随晨报发送到微信。此选项不发送研究方向，模型不可用时改用本地导读。",
   };
   let mobile;
 
+  function syncWechatOptions() {
+    const subscriptions = $("#mobileWechatSubscriptions");
+    subscriptions.disabled = !$("#mobileWechatPosts").checked;
+    if (subscriptions.disabled) subscriptions.checked = false;
+  }
+
   function renderMobile(value) {
-    const { configured, enabled, last } = value;
-    mobile = { ...value, format: configured ? value.format || "links" : "digest" };
+    const { configured, enabled, last, dailyStatus, modelStatus } = value;
+    const wechatPosts = !!(configured && value.wechatPosts);
+    mobile = { ...value, format: configured ? value.format || "links" : "digest",
+      wechatPosts, wechatSubscriptions: wechatPosts && !!value.wechatSubscriptions };
     $("#mobileState").innerHTML = enabled ? tag("自动推送已开启", "ok") : tag(configured ? "已配置 · 自动推送关闭" : "未配置");
     $("#mobileKey").value = "";
     $("#mobileKey").placeholder = configured ? "密钥已保存，留空保持不变" : "粘贴 SendKey";
     $("#mobileFormat").value = mobile.format;
     $("#mobileFormatHint").textContent = formatHints[mobile.format];
     $("#mobileEnabled").checked = enabled;
+    $("#mobileWechatPosts").checked = mobile.wechatPosts;
+    $("#mobileWechatSubscriptions").checked = mobile.wechatSubscriptions;
+    syncWechatOptions();
     $('[data-act="mobileTest"]').disabled = !configured;
     $('[data-act="mobileToday"]').disabled = !configured || !enabled;
     $('[data-act="mobileClear"]').hidden = !configured;
-    $("#mobileLast").textContent = last ? [last.date, last.message].filter(Boolean).join(" · ") : "";
-    $("#mobileLast").classList.toggle("tool-error", ["rejected", "uncertain"].includes(last?.state));
+    const status = dailyStatus || last;
+    $("#mobileLast").textContent = status ? [status.date, status.message].filter(Boolean).join(" · ") : "";
+    $("#mobileLast").classList.toggle("tool-error", ["rejected", "uncertain"].includes(status?.state));
+    $("#mobileModel").textContent = modelStatus || "";
   }
 
   function fillPath(folder) {
@@ -2613,18 +2941,27 @@ function readingSettings(returnId) {
     const feedback = $(isMobile ? "#mobileFeedback" : "#notesFeedback");
     const sendkey = $("#mobileKey").value.trim();
     const enabled = $("#mobileEnabled").checked;
+    const wechatPosts = $("#mobileWechatPosts").checked;
+    const wechatSubscriptions = wechatPosts && $("#mobileWechatSubscriptions").checked;
     const format = $("#mobileFormat").value;
     const manual = action === "mobileTest" || action === "mobileToday";
     feedback.classList.remove("tool-error");
-    if (manual && (sendkey || enabled !== mobile.enabled || format !== mobile.format)) {
+    if (manual && (sendkey || enabled !== mobile.enabled || format !== mobile.format ||
+        wechatPosts !== mobile.wechatPosts || wechatSubscriptions !== mobile.wechatSubscriptions)) {
       feedback.textContent = "请先保存推送设置，再发送消息";
       return;
     }
-    if (action === "mobileSave" && format === "review" && mobile.format !== "review" &&
-        !confirm("确认启用微信晨报的中文解读？\n\n" + formatHints.review)) return;
+    if (action === "mobileSave") {
+      const changes = [];
+      if (["review", "deepseek"].includes(format) && mobile.format !== format)
+        changes.push("确认启用微信晨报的中文导读？\n" + formatHints[format]);
+      if (wechatSubscriptions && !mobile.wechatSubscriptions)
+        changes.push("确认微信晨报包含当前和今后手动订阅的公众号？\n" + $("#mobileWechatPrivacy").textContent);
+      if (changes.length && !confirm(changes.join("\n\n"))) return;
+    }
     if (manual && !confirm(action === "mobileTest"
       ? "确认通过 Server酱向已绑定的微信发送一条测试消息？"
-      : "确认通过 Server酱向已绑定的微信推送今日晨报的公开论文？今天将不再自动推送。")) return;
+      : `确认通过 Server酱向已绑定的微信推送今日晨报的公开论文${wechatPosts ? "及符合条件的公众号精选" : ""}${wechatSubscriptions ? "（含我订阅的公众号）" : ""}？今天将不再自动推送。`)) return;
     if (action === "mobileClear" && !confirm("确认清除本机 SendKey 并关闭手机推送？")) return;
     panel.setAttribute("aria-busy", "true");
     const controls = panel.querySelectorAll("button:enabled, input:enabled, select:enabled");
@@ -2648,9 +2985,10 @@ function readingSettings(returnId) {
         feedback.textContent = notes.configured ? "已保存　" + notes.folder : "已关闭笔记目录";
       } else {
         const routes = { mobileSave: "config", mobileClear: "clear", mobileTest: "test", mobileToday: "today" };
-        updated = await api("mobile/" + routes[action], action === "mobileSave" ? { sendkey, enabled, format } : {});
+        updated = await api("mobile/" + routes[action], action === "mobileSave" ? { sendkey, enabled, format, wechatPosts, wechatSubscriptions } : {});
         if (!active()) return;
-        feedback.textContent = manual ? "" : action === "mobileClear" ? "已清除密钥" : "推送设置已保存";
+        feedback.textContent = action === "mobileTest" ? updated.last?.message || "" :
+          manual ? "" : action === "mobileClear" ? "已清除密钥" : "推送设置已保存";
       }
     } catch (err) {
       feedback.classList.add("tool-error");
@@ -2671,6 +3009,7 @@ function readingSettings(returnId) {
   panel.addEventListener("change", (e) => {
     if (e.target.id === "notesVault" && e.target.value) fillPath(e.target.value);
     if (e.target.id === "mobileFormat") $("#mobileFormatHint").textContent = formatHints[e.target.value];
+    if (e.target.id === "mobileWechatPosts") syncWechatOptions();
   });
   api("reading/settings").then(({ notes, mobile }) => {
     if (!active()) return;
@@ -2736,7 +3075,7 @@ function paperSummary(paper) {
     .filter(([key]) => paper[key].length)
     .map(([key, name]) => `${name} ${paper[key].length}`);
   if (paper.preprints) limits.push("含预印本");
-  if (paper.clues) limits.push("含公众号线索");
+  if (paper.clues) limits.push("公众号精选");
   return limits.join(" · ") || "不限期刊";
 }
 
@@ -2805,7 +3144,7 @@ function topicFields(t, q, advanced = false) {
       `<label>${label}${personalMode && f === "any"
         ? `<textarea data-rule="${t}.${f}" placeholder="${ph}" rows="3">${esc(q[f].join("，"))}</textarea>`
         : `<input data-rule="${t}.${f}" placeholder="${ph}" value="${esc(q[f].join("，"))}">`}</label>`).join("")}
-    <div class="stack compact-toggles">${toggle(t + ".clues", "收录公众号线索", q.clues)}${t === "paper" ? toggle(t + ".preprints", "包含预印本", q.preprints) : ""}</div>
+    <div class="stack compact-toggles">${toggle(t + ".clues", personalMode && t === "paper" ? "公众号精选 · 每期额外最多 2 篇" : "收录公众号线索", q.clues)}${t === "paper" ? toggle(t + ".preprints", "包含预印本", q.preprints) : ""}</div>
     ${advanced ? "" : `<label>每期最多条数<input type="number" required min="1" max="30" data-rule="${t}.limit" value="${q.limit}"></label>`}
     <div class="source-picks wide">${db.sources.filter((v) => v.topic === t).map((v) => {
       const on = q.sources.includes(v.name);
@@ -3003,7 +3342,7 @@ function projectAssignment(o) {
     <select id="paperProject" data-doc="${o.id}" class="inline-select">
       <option value="">${esc(auto)}</option>${projectOptions(o.projectManual ? String(o.projectId) : "")}
     </select>
-  </label>`;
+  </label>${o.relatedProjects?.length ? `<p class="fine">同时关联 ${esc(o.relatedProjects.map(projectName).join("、"))}。阅读反馈归入主项目。</p>` : ""}`;
 }
 
 function relevance(o) {
@@ -3027,19 +3366,24 @@ function detail(id, g, recheck = true) {
     ? [...db.group, ...db.board, ...(team && weekData ? weekData.entries : [])].find((i) => i.id === +id)
     : get(id);
   if (!o) return;
+  const row = !g && displayedDaily()?.entries.find((x) => x.id === o.id);
+  const post = isDailyPost(o);
+  const guide = !post && row?.guide;
+  const title = post ? o.title : guide?.heading || o.headline || o.title;
+  const content = post ? renderSummary(o.excerpt || "暂无推文摘录，请打开原文阅读。", "detail") : guideContent(guide, o);
   const moreSources = o.origins.filter((x) => x.url && x.url !== o.url);
   show(
-    `${o.code} · ${titles[o.topic]}`,
+    `${o.code} · ${post ? "公众号推文" : titles[o.topic]}`,
     `<div class="detail-meta-block">
-      <h3 class="detail-title">${esc(o.headline || o.title)}</h3>
-      ${o.headline && o.title && o.headline.trim() !== o.title.trim() ? `<div class="fine">${esc(o.title)}</div>` : ""}
+      <h3 class="detail-title">${esc(title)}</h3>
+      ${title && o.title && title.trim() !== o.title.trim() ? `<div class="fine">${esc(o.title)}</div>` : ""}
       ${o.authors ? `<div class="detail-authors">${esc(o.authors)}</div>` : ""}
       <div class="detail-meta-line">
-        ${rubric(o.topic)}
+        ${post ? '<span class="marker">公众号推文</span>' : rubric(o.topic)}
         <span class="sep">·</span>
-        <span>${esc(o.journal || o.source)}</span>
+        <span>${esc(post ? o.source : o.journal || o.source)}</span>
         <span class="sep">·</span>
-        <span class="mono-date">${date(o.date)}</span>
+        <span class="mono-date">${date(itemDate(o))}</span>
         ${o.private ? `<span class="marker">私人资料</span>` : ""}
       </div>
       ${o.doi ? `<div class="detail-doi">DOI　<span>${esc(o.doi)}</span></div>` : ""}
@@ -3047,7 +3391,7 @@ function detail(id, g, recheck = true) {
     </div>
     ${personalMode ? `<section class="reading-status">
       ${isPaper(o) ? `<div class="between wrap reading-actions"><strong>阅读标记</strong>${saveButton(o, true)}</div>${ratingRow(o)}` : ""}
-      <div id="paperRecommendation">${projectAssignment(o)}${relevance(o)}</div>
+      <div id="paperRecommendation">${post && row?.reason ? `<p class="fine">本期入选依据　${esc(row.reason)}</p>` : projectAssignment(o) + relevance(o)}</div>
       <div id="readingStatus" data-doc="${o.id}" aria-live="polite">${readingDetail(o)}</div>
       ${openAccessRow(o)}
     </section>` : ""}
@@ -3058,12 +3402,12 @@ function detail(id, g, recheck = true) {
     }
     <div class="detail-prose-block">
       <div class="between wrap">
-        <div class="detail-rubric">${o.generated ? "AI 解读 · " : ""}${esc(o.evidence)}</div>
+        <div class="detail-rubric">${post ? "推文摘录" : guideSource(guide) || (o.generated ? "AI 解读 · " : "") + esc(o.evidence)}${!post && o.abstract_source === "OpenAlex" ? " · OpenAlex" : ""}</div>
         ${summaryButton(o, g)}
       </div>
-      ${renderSummary(o.summary || o.excerpt || "暂无摘要。请通过原文核实研究结论。", "detail")}
+      ${content || renderSummary(o.summary || o.excerpt || "暂无摘要。请通过原文核实研究结论。", "detail")}
     </div>
-    ${o.summary && o.excerpt ? `<details class="excerpt-fold"><summary>查看原始摘录</summary><p class="detail">${esc(o.excerpt)}</p></details>` : ""}
+    ${!content && o.summary && o.excerpt ? `<details class="excerpt-fold"><summary>查看原始摘录</summary><p class="detail">${esc(o.excerpt)}</p></details>` : ""}
     ${personalMode ? "" : `<div class="hint">${esc(ruleReason(o, g))}</div>`}
     ${o.type === "clue" ? `<div class="clue-box"><p class="sub">公众号报道仅作线索。确认题名和作者后，可关联一篇或多篇论文。</p>${btn("lookup:" + o.id, "核对并关联 DOI", "search", "btn ghost")}</div>` : ""}
     ${
@@ -3082,7 +3426,7 @@ function detail(id, g, recheck = true) {
             .join("")}</div>`
         : ""
     }
-    ${o.wx && !g ? btn((o.blocked ? "wxRestore:" : "wxHide:") + o.id, o.blocked ? "恢复这篇文章" : "标为广告", "", "text-link") : ""}
+    ${o.wx && !g ? btn((o.blocked ? "wxRestore:" : "wxHide:") + o.id, o.blocked ? "恢复这篇文章" : personalMode ? "不看这篇" : "标为广告", "", "text-link") : ""}
     <div class="modal-foot between wrap">
       <div class="row wrap">
         ${isPaper(o) ? "" : saveButton(o)}${shareButton(o, "分享到课题组", "btn ghost")}
@@ -3149,6 +3493,35 @@ async function refreshAblesciDay() {
 
 window.addEventListener("focus", refreshAblesciDay);
 document.addEventListener("visibilitychange", refreshAblesciDay);
+
+// A background WebView can outlive the previous day or wake before the daily job.
+let checkingMorning = false;
+async function refreshMorning() {
+  const paused = () => document.hidden || view !== "home" || activeEdition || term || busy ||
+    modal.open || dateMenuOpen || $(".drawer.open, .brief-popup:not([hidden])") ||
+    document.activeElement === $("#search") || !$("#page");
+  if (!personalMode || !db?.rules.daily || checkingMorning || paused()) return;
+  const now = new Date().toLocaleString("sv-SE", { timeZone: "Asia/Shanghai" });
+  const day = now.slice(0, 10);
+  if (db.today?.period === day || now.slice(11, 16) < db.rules.time) return;
+  const previous = db;
+  const revision = dashboardRevision;
+  checkingMorning = true;
+  try {
+    const next = await api("dashboard");
+    if (previous !== db || revision !== dashboardRevision || paused() || !next.today) return;
+    db = next;
+    draw();
+  } catch {
+    // Keep the current page during a temporary local service interruption.
+  } finally {
+    checkingMorning = false;
+  }
+}
+
+window.addEventListener("focus", refreshMorning);
+document.addEventListener("visibilitychange", refreshMorning);
+setInterval(refreshMorning, 60000);
 
 function requestControls(id, state) {
   const set = (value, label) => btn("ablesciState:" + id + ":" + value, label, "", "text-link");
@@ -3370,7 +3743,7 @@ function preview() {
     <div class="compact-list">${
       mine()
         .map(
-          (o) =>
+          (o) => isDailyPost(o) ? dailyPost(o) :
             `<div class="compact"><div class="compact-meta">${rubric(o.topic)}<span class="mono-code">${esc(o.code)}</span></div><strong class="compact-title">${esc(o.headline || o.title)}</strong><p class="sub">${esc(o.summary || (o.excerpt || "").slice(0, 260) || "仅题录")}</p><div class="between wrap"><small>${esc(o.reason)}</small>${ext(o.url, "原文", o)}</div></div>`,
         )
         .join("") || empty("无匹配内容")
@@ -3434,10 +3807,77 @@ matchMedia("(max-width: 860px)").addEventListener("change", () => {
   if (toc) toc.open = !matchMedia("(max-width: 860px)").matches;
 });
 
-async function openIssue(action) {
+let archivedDaily = null;
+let guideTimer;
+const guideRequests = new Set();
+
+function displayedDaily() {
+  if (!personalMode || term) return null;
+  if (view === "home") return activeEdition || db.today;
+  return view === "log" && modal.open ? archivedDaily : null;
+}
+
+function guideControl(issue) {
+  if (!issue) return "";
+  const day = issue.period;
+  if (guideRequests.has(day) || issue.guidePending) {
+    if (!guideRequests.has(day)) followGuide(day);
+    return `<span class="fine" role="status" data-guide-pending="${esc(day)}">正在生成中文导读…</span>`;
+  }
+  if (!issue.canTranslate) return "";
+  const partial = issue.entries.some((row) => guideSource(row.guide));
+  return btn("translateDaily:" + esc(day), partial ? "补全中文导读" : "生成中文导读", "", "text-link");
+}
+
+// Only update the edition that started the request. The reader can switch dates meanwhile.
+function applyDailyGuide(issue) {
+  const day = issue.period;
+  if (db.today?.period === day) db.today = issue;
+  if (activeEdition?.period === day) activeEdition = issue;
+  if (archivedDaily?.period === day) archivedDaily = issue;
+  if (displayedDaily()?.period !== day) return;
+  if (view === "home" && $("#page")) page();
+  if (view === "log" && $("#dailyArchive")) return openIssue("issue:mine:daily:" + day, issue);
+}
+
+function followGuide(day) {
+  clearTimeout(guideTimer);
+  guideTimer = setTimeout(async () => {
+    const status = $("[data-guide-pending]");
+    if (status?.dataset.guidePending !== day || guideRequests.has(day)) return;
+    try {
+      const issue = await api("edition/daily/" + encodeURIComponent(day) + "?group=false");
+      if (!status.isConnected) return;
+      if (issue.guidePending) followGuide(day);
+      else await applyDailyGuide(issue);
+    } catch {
+      if (status.isConnected) status.textContent = "导读状态更新失败，请重新打开本期晨报";
+    }
+  }, 5000);
+}
+
+async function translateDaily(day, button) {
+  const issue = displayedDaily();
+  if (issue?.period !== day || !issue.canTranslate || issue.guidePending || guideRequests.has(day)) return;
+  if (!confirm(`为 ${day} 的晨报生成中文导读？\n\n将通过本机已登录的 DeepSeek 账号发送最多 5 篇公开论文的题名、摘要和按关注词概括的研究方向。按量计费，仅更新桌面晨报，不发送微信。`)) return;
+  guideRequests.add(day);
+  button.outerHTML = guideControl(issue);
+  let result;
+  try {
+    result = await api("edition/daily/" + encodeURIComponent(day) + "/translate", {});
+  } finally {
+    guideRequests.delete(day);
+    const status = $("[data-guide-pending]");
+    if (!result && status?.dataset.guidePending === day) status.outerHTML = guideControl(displayedDaily());
+  }
+  await applyDailyGuide(result);
+  if (!result.guidePending) toast(result.canTranslate ? "仍有部分内容未翻译，已保留可用内容" : "中文导读已更新");
+}
+
+async function openIssue(action, updated) {
   const [operation, scope, kind, day] = action.split(":");
   const group = scope === "group";
-  const report = await api("edition/" + kind + "/" + day + "?group=" + group);
+  const report = updated || await api("edition/" + kind + "/" + day + "?group=" + group);
   const title = (group ? "课题组" : "个人") + (kind === "daily" ? "晨报" : "周报");
   const origin = report.mode === "catchup" ? "补生成" : "生成";
   const stamp =
@@ -3445,10 +3885,10 @@ async function openIssue(action) {
   const warning = report.problems
     .map((x) => x.source + "（" + (x.last ? "上次成功 " + x.last.slice(0, 10) : "未成功采集") + "）")
     .join("、");
-  const note = (x) => x.summary || x.excerpt || "仅题录，暂无可核实摘要。";
+  const note = (x) => isDailyPost(x) ? postExcerpt(x) : x.summary || x.excerpt || "仅题录，暂无可核实摘要。";
   const reason = (x) => x.reason || (x.actions || []).join(" / ");
-  const source = (x) =>
-    [x.journal || x.source, x.date, x.generated ? "AI 解读" : x.evidence].filter(Boolean).join(" · ");
+  const source = (x, guide) =>
+    [x.journal || x.source, itemDate(x), guideSource(guide) || (x.generated ? "AI 解读" : x.evidence)].filter(Boolean).join(" · ");
   if (operation === "exportIssue") {
     const safe = (s) =>
       String(s || "")
@@ -3456,13 +3896,13 @@ async function openIssue(action) {
         .replace(/[\\\x60*_#<>\[\]!|]/g, "\\$&");
     const sections = ["# " + title, stamp];
     if (warning) sections.push("部分来源未同步成功 · " + safe(warning));
-    for (const [topic, name] of Object.entries(titles)) {
-      const rows = report.entries.filter((x) => x.topic === topic);
+    for (const [topic, name] of Object.entries({ ...titles, wechat: "公众号精选" })) {
+      const rows = report.entries.filter((x) => (isDailyPost(x) ? "wechat" : x.topic) === topic);
       if (!rows.length) continue;
       sections.push("## " + name);
       for (const x of rows) {
         sections.push(
-          "### " + x.code + " " + safe(x.headline || x.title),
+          "### " + x.code + " " + safe(isDailyPost(x) ? x.title : x.headline || x.title),
           safe(source(x)),
           safe(reason(x)),
           safe(note(x)),
@@ -3474,21 +3914,25 @@ async function openIssue(action) {
     saveText(sections.join("\n\n"), scope + "-" + kind + "-" + day + ".md");
     return;
   }
+  archivedDaily = personalMode && !group && kind === "daily" ? report : null;
   show(
     title + " · " + day,
-    `<div class="between wrap"><small>${esc(stamp)}</small>${btn("exportIssue:" + scope + ":" + kind + ":" + day, "导出 Markdown", "down", "btn ghost")}</div>
+    `<div class="between wrap"><small>${esc(stamp)}</small>${guideControl(archivedDaily)}${btn("exportIssue:" + scope + ":" + kind + ":" + day, "导出 Markdown", "down", "btn ghost")}</div>
     ${warning ? `<p class="issue-warning">部分来源未同步成功 · ${esc(warning)}</p>` : ""}
     ${report.hidden ? `<p class="fine">按当前可见范围隐藏了 ${report.hidden} 条。</p>` : ""}
-    <div class="compact-list">${
+    <div class="compact-list"${archivedDaily ? ' id="dailyArchive"' : ""}>${
       report.entries
-        .map(
-          (x) => `<article class="compact">
-      <div class="compact-meta">${rubric(x.topic)} <span class="mono-code">${esc(x.code)}</span> ${esc(source(x))}</div>
-      <h3 class="compact-title">${esc(x.headline || x.title)}</h3>
-      <p class="detail">${esc(note(x))}</p>
+        .map((x) => {
+          if (archivedDaily && isDailyPost(x)) return dailyPost(x);
+          const guide = archivedDaily && x.guide;
+          return `<article class="compact">
+      <div class="compact-meta">${rubric(x.topic)} <span class="mono-code">${esc(x.code)}</span> ${esc(source(x, guide))}</div>
+      <h3 class="compact-title">${esc(guide?.heading || x.headline || x.title)}</h3>
+      ${guide?.heading && guide.heading !== x.title ? `<p class="fine">${esc(x.title)}</p>` : ""}
+      ${guideContent(guide, x) || `<p class="detail">${esc(note(x))}</p>`}
       <div class="between wrap"><small>${esc(reason(x))}</small><div class="row wrap">${ext(x.url)}${isPaper(get(x.id)) ? btn("detail:" + x.id, "完整档案", "", "text-link") : ""}${get(x.id) ? saveButton(x) : ""}</div></div>
-    </article>`,
-        )
+    </article>`;
+        })
         .join("") || empty("本期没有可见条目")
     }</div>`,
   );
@@ -3612,7 +4056,7 @@ async function act(action, el) {
       `<div class="lightbox-wrap">
         <img class="lightbox-img" src="${esc(item.image)}" alt="" referrerpolicy="no-referrer">
         <div class="modal-foot between wrap">
-          <span class="fine">${esc(item.journal || item.source)} · ${shortDate(item.date)}</span>
+          <span class="fine">${esc(item.journal || item.source)} · ${shortDate(itemDate(item))}</span>
           ${ext(item.url, "阅读原文", item)}
         </div>
       </div>`,
@@ -3761,6 +4205,7 @@ async function act(action, el) {
     await api("wechrss/forget", p);
     return reload();
   }
+  if (a === "wxQuick" && personalMode && db.wechat) return openWxFinder();
   if (a === "wxView" || a === "wxMore") {
     if (a === "wxMore") limit += 15;
     else {
@@ -3795,6 +4240,11 @@ async function act(action, el) {
     return;
   }
   if (a === "issue" || a === "exportIssue") return openIssue(action);
+  if (personalMode && a === "translateDaily") {
+    // Keep the rest of the reader interactive while the model is working.
+    translateDaily(id, el).catch((err) => toast(err.message));
+    return;
+  }
   if (personalMode && a === "ablesciCheckin") {
     const { today, checked } = db.ablesci;
     db.ablesci = await api("ablesci/checkin", { date: today, checked: !checked });
@@ -4101,6 +4551,12 @@ async function act(action, el) {
     toast("正在调用个人大模型进行语义精筛与高密度解读，请稍候…");
     const r = await api("curation/run", {});
     await reload();
+    if (r.previewIds) {
+      const rows = r.previewIds.map(get).filter(Boolean);
+      show("智能重筛结果", `<p class="sub">本次重筛仅供查看。已归档晨报和推送记录保持不变。</p>
+        <div class="stack">${rows.map(o => btn("detail:" + o.id, o.title, "arrow", "text-link")).join("") || "暂无符合条件的文献"}</div>`);
+      return;
+    }
     toast(`精筛完成：入选 ${r.count} 篇` + (r.rejectedCount ? `，附 ${r.rejectedCount} 条取舍说明` : ""));
     return;
   }
@@ -4142,7 +4598,7 @@ async function act(action, el) {
         `匹配预览 · ${r.items.length} 条`,
         `<p class="sub">仅预览本次修改，尚未保存。</p><div class="compact-list">${r.items
           .map(
-            (x) =>
+            (x) => isDailyPost(get(x.id)) ? dailyPost({ ...get(x.id), ...x }) :
               `<div class="compact"><strong class="compact-title">${esc(x.title)}</strong><p class="sub">命中　${esc(x.reason)}</p></div>`,
           )
           .join(
@@ -4333,7 +4789,15 @@ document.addEventListener("input", (e) => {
     return;
   }
   if (q.id === "wxFeed") updateFeedHint();
-  if (q.id === "search") searchLibrary(q.value);
+  if (q.id === "search") {
+    if (personalMode && db.wechat && e.inputType === "insertFromPaste" && wxArticleLink(q.value)) {
+      const link = q.value;
+      q.value = term;
+      openWxFinder(link);
+      return;
+    }
+    searchLibrary(q.value);
+  }
   if (q.dataset.rule) {
     const [a, b] = q.dataset.rule.split(".");
     if (b)

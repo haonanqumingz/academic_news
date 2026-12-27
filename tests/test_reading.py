@@ -160,6 +160,60 @@ class ReadingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.api.get("/api/reading/settings")).status_code, 401)
         self.assertEqual((await self.api.post("/api/mobile/today")).status_code, 401)
 
+    async def test_personal_reselection_cannot_overwrite_an_archived_edition(self):
+        with s.db() as c:
+            items = list(s.visible(c, 1).values())
+            server.editions.record(c, 1, "daily", s.now(), items, "web")
+            server.editor.record_memory(c, 1, items)
+            old = [tuple(row) for row in c.execute("SELECT * FROM editions")]
+            memory = [tuple(row) for row in c.execute("SELECT * FROM push_memory")]
+        with (patch.object(server.llm, "configured", return_value=True),
+              patch.object(server.editor, "curate_user", return_value={"picked": []}),
+              patch.object(server.editor, "enrich_user"),
+              patch.object(server.editor, "selection", return_value=([], {}))):
+            self.assertEqual(server.run_curation({"id": 1})["previewIds"], [])
+        with s.db() as c:
+            self.assertEqual(old, [tuple(row) for row in c.execute("SELECT * FROM editions")])
+            self.assertEqual(memory, [tuple(row) for row in c.execute("SELECT * FROM push_memory")])
+
+    async def test_daily_translation_is_personal_explicit_and_server_selected(self):
+        day = s.now().date().isoformat()
+        url = "/api/edition/daily/" + day
+        with s.db() as c:
+            doc = s.put(c, dict(type="paper", title="Thermal transport", doi="10.1234/test",
+                               excerpt="Heat transport was measured.", evidence="论文摘要"), 0, "npj")
+            server.editions.record(c, 1, "daily", s.now(), list(s.visible(c, 1).values()), "web")
+            raw = c.execute("SELECT entries FROM editions").fetchone()[0]
+        reply = s.pack({"papers": {"1": {"heading": "热输运", "abstract_zh": "测量了热输运。"}}})
+        with (patch.object(server.mobile_push.mobile_review, "_deepseek", return_value=reply) as model,
+              patch.object(server.editor, "trigger_enrich_user")):
+            self.assertTrue((await self.api.get(url)).json()["canTranslate"])
+            self.assertTrue((await self.api.get("/api/dashboard")).json()["today"]["canTranslate"])
+            with patch.object(s, "PERSONAL", False):
+                self.assertEqual((await self.api.post(url + "/translate")).status_code, 403)
+            self.assertEqual((await self.api.post(url + "/translate", headers={"X-Lab": "0"})).status_code, 403)
+            self.assertEqual((await self.api.post("/api/edition/daily/absent/translate")).status_code, 400)
+            model.assert_not_called()
+            result = await self.api.post(url + "/translate", json={"title": "Do not send this"})
+            self.assertEqual(result.status_code, 200)
+            issue = result.json()
+            self.assertFalse(issue["canTranslate"] or issue["guidePending"])
+            entries = {item["id"]: item for item in issue["entries"]}
+            self.assertNotIn("guide", entries[1])
+            self.assertEqual(entries[doc]["guide"]["heading"], "热输运")
+            self.assertEqual(entries[doc]["title"], "Thermal transport")
+            self.assertEqual((await self.api.get(url)).json(), issue)
+            self.assertEqual((await self.api.get("/api/dashboard")).json()["today"], issue)
+            self.assertEqual((await self.api.post(url + "/translate")).json(), issue)
+            model.assert_called_once()
+            self.assertEqual(json.loads(model.call_args.args[1]), {
+                "1": {"title": "Thermal transport", "abstract": "Heat transport was measured."}
+            })
+        with s.db() as c:
+            self.assertEqual(raw, c.execute("SELECT entries FROM editions").fetchone()[0])
+            self.assertFalse(c.execute("SELECT 1 FROM mobile_push_history").fetchone())
+            self.assertFalse(c.execute("SELECT 1 FROM mobile_outbox").fetchone())
+
     async def test_mobile_controls_do_not_echo_invalid_key(self):
         secret = "SCT" + "sensitive" * 32
         resp = await self.api.post("/api/mobile/config", json={"sendkey": secret, "enabled": False})
@@ -170,12 +224,19 @@ class ReadingTests(unittest.IsolatedAsyncioTestCase):
             with patch.object(server.mobile_push, method, return_value={"enabled": False}) as mock:
                 resp = await self.api.post("/api/mobile/" + route, json=params if route == "config" else {})
                 self.assertEqual(resp.json(), {"enabled": False})
-                mock.assert_called_once_with(*(["SCTexample", False, "links"] if route == "config" else []))
+                mock.assert_called_once_with(*(["SCTexample", False, "links", False, False] if route == "config" else []))
         with patch.object(server.mobile_push, "configure", return_value={"format": "review"}) as save:
             resp = await self.api.post("/api/mobile/config", json={**params, "format": "review"})
             self.assertEqual(resp.json(), {"format": "review"})
-            save.assert_called_once_with("SCTexample", False, "review")
+            save.assert_called_once_with("SCTexample", False, "review", False, False)
             resp = await self.api.post("/api/mobile/config", json={**params, "format": secret})
             self.assertEqual(resp.status_code, 422)
             self.assertNotIn(secret, resp.text)
             save.assert_called_once()
+            resp = await self.api.post("/api/mobile/config", json={**params, "wechatSubscriptions": "true"})
+            self.assertEqual(resp.status_code, 422)
+            save.assert_called_once()
+            resp = await self.api.post("/api/mobile/config", json={**params, "wechatPosts": True,
+                                                                  "wechatSubscriptions": True})
+            self.assertEqual(resp.status_code, 200)
+            save.assert_called_with("SCTexample", False, "links", True, True)

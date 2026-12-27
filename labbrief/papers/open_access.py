@@ -89,7 +89,7 @@ def _link(url, source, kind, version, license_id):
 def _fetch(endpoint, params):
     with requests.get(
         endpoint, params=params, timeout=(4, 6), allow_redirects=False, stream=True,
-        headers={"Accept": "application/json", "User-Agent": "LabBrief/0.11 (research journal reader)"},
+        headers={"Accept": "application/json", "User-Agent": "LabBrief/1.0 (research journal reader)"},
         auth=lambda request: request,  # Do not attach credentials from a user's netrc.
     ) as response:
         if response.status_code == 404 and endpoint.startswith(_OPENALEX):

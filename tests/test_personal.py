@@ -5,12 +5,13 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 
 import server
 from labbrief import store as s
+from labbrief.feeds import public_wechat, wechat_articles, wx_directory, wxfeeds
 from labbrief.notifications import delivery
 
 
@@ -97,6 +98,156 @@ class PersonalTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.api.get("/api/week")).json()["entries"][0]["id"], doc)
         self.assertEqual((await self.api.post(f"/api/item/{doc}/unsave")).status_code, 200)
         self.assertFalse((await self.api.get("/api/week")).json()["entries"])
+
+    async def test_public_account_lookup_and_single_bookmark(self):
+        await self.open_app()
+        view = (await self.api.get("/api/dashboard")).json()
+        names, ids = view["wechat"]["catalog"], wxfeeds.account_ids()
+        self.assertEqual(len(ids), len(set(ids.values())))
+        self.assertTrue(all(wxfeeds.ID.fullmatch(k) and k in names for k in ids))
+        feed = next(k for k in ids if k not in view["wechat"]["builtins"])
+        from urllib.parse import quote
+
+        link = "https://mp.weixin.qq.com/s?__biz=" + quote(ids[feed]) + "&mid=2&idx=1&sn=" + "a"*32
+        lookup = "/api/wechat/resolve"
+        save = "/api/wechat/bookmark"
+        response = await self.api.post(lookup, json={"link": "推荐：" + link + "&scene=4。"})
+        result = response.json()
+        self.assertEqual((result["feed"], result["name"], result["url"]), (feed, names[feed], link))
+        self.assertIsNone(result["doc"])
+        for bad in (link + " " + link, link.replace(".com/", ".com.evil.test/"),
+                    link.replace("mp.", "user@mp."), link.replace(".com/", ".com:8080/"), link[:-2]):
+            self.assertEqual((await self.api.post(lookup, json={"link": bad})).status_code, 400)
+        doc = (await self.api.post(save, json={"link": link, "title": "单篇收藏"})).json()["id"]
+        self.assertEqual((await self.api.post(save, json={"link": link + "&scene=8"})).json()["id"], doc)
+        self.assertTrue((await self.api.post(lookup, json={"link": link})).json()["saved"])
+        view = (await self.api.get("/api/dashboard")).json()
+        self.assertFalse(view["wechat"]["subscriptions"])
+        item, = view["items"]
+        self.assertTrue(item["private"] and item["libraryMatch"] and item["activity"]["save"])
+        self.assertFalse(item["wxMatch"])
+        self.assertEqual(item["title"], "单篇收藏")
+        with s.db() as c:
+            c.execute("UPDATE switches SET enabled=0 WHERE code='favorites'")
+        self.assertEqual((await self.api.post(save, json={"link": link})).status_code, 400)
+
+    async def test_short_article_read_only_public_metadata_and_fallback(self):
+        await self.open_app()
+        link = "https://mp.weixin.qq.com/s/" + "u"*22
+        feed, biz = next(iter(wxfeeds.account_ids().items()))
+        html = (f'<script>var biz="{biz}"</script><meta property="og:title" content="公开文章">')
+        response = Mock(status_code=200)
+        response.iter_content.return_value = [html.encode()]
+        with patch.object(wechat_articles.requests, "get", return_value=response) as get:
+            result = wechat_articles.resolve(link + "?scene=3")
+            self.assertEqual((result["feed"], result["title"]), (feed, "公开文章"))
+            get.assert_called_once_with(link, allow_redirects=False, timeout=(3, 5), stream=True)
+            response.close.assert_called_once()
+            response.status_code = 302
+            response.headers = {"Location": "https://example.org/check"}
+            self.assertFalse(wechat_articles.resolve(link)["feed"])
+            self.assertEqual(get.call_count, 2)
+        with s.db() as c:
+            doc = s.put(c, dict(type="clue", topic="paper", title="原始题名", source="材料人",
+                                url=link + "?scene=2"), 0, "wxmat")
+        self.assertEqual(wechat_articles.bookmark(link, "不覆盖"), {"id": doc})
+        self.assertEqual(wechat_articles.resolve(link)["title"], "原始题名")
+        with s.db() as c:
+            self.assertFalse(s.visible(c, 1)[doc]["has_private"])
+
+    async def test_external_directory_refresh_preserves_unavailable_lists_and_direct_rss(self):
+        await self.open_app()
+        original = (await self.api.get("/api/dashboard")).json()["wechat"]
+        self.assertIn("学术之友", original["catalog"].values())
+        self.assertIn("计算材料学", original["catalog"].values())
+        self.assertIn(wx_directory.XLAB, original["providers"].values())
+
+        def page(url, **kwargs):
+            if url == wx_directory.LISTS[wx_directory.PEI][0]:
+                return ("<li>微信公众号-公开热学: https://decemberpei.cyou/rssbox/research.xml</li>"
+                        "<li>微信公众号-伪造: https://example.org/research.xml</li>").encode()
+            raise OSError("offline")
+
+        with patch.object(wx_directory.sources, "fetch", side_effect=page):
+            refresh = await self.api.post("/api/wechat/catalog", json={})
+        self.assertEqual(set(refresh.json()["failed"]), {"Wechat-Scholar", wx_directory.XLAB})
+        current = (await self.api.get("/api/dashboard")).json()["wechat"]
+        self.assertIn(wx_directory.XLAB, current["providers"].values())
+        self.assertNotIn("伪造", current["catalog"].values())
+        feed = next(key for key, value in current["catalog"].items() if value == "公开热学")
+        rss = ("<rss><channel><title>公开热学</title><item><title>界面热导</title>"
+               "<link>https://mp.weixin.qq.com/s/" + "h"*22 + "</link></item></channel></rss>")
+        with patch.object(public_wechat, "_download", return_value=rss.encode()) as fetch:
+            result = await self.api.post("/api/wechat/follow", json=dict(feed=feed, topic="paper"))
+            self.assertEqual(result.json()["matched"], 1)
+            fetch.assert_called_once_with("https://decemberpei.cyou/rssbox/research.xml")
+        extra = rss.replace("公开热学", "目录外热学").replace("h"*22, "z"*22)
+        with patch.object(public_wechat, "_download", return_value=extra.encode()):
+            result = await self.api.post("/api/wechat/rss", json={"url": "https://feeds.example.org/test.xml"})
+            self.assertEqual(result.json()["matched"], 1)
+        with s.db() as c:
+            self.assertEqual(len(wxfeeds.subscriptions(c, 1)), 2)
+            self.assertEqual(len(s.visible(c, 0)), 0)
+
+    async def test_personal_account_filters_at_sync_and_rechecks_changes(self):
+        await self.open_app()
+        view = (await self.api.get("/api/dashboard")).json()
+        account = view["wechat"]
+        built = next(iter(account["builtins"]))
+        follow = "/api/wechat/follow"
+        self.assertEqual((await self.api.post(follow, json=dict(feed=built, topic="paper"))).status_code, 400)
+        feed = next(k for k in wxfeeds.account_ids() if k not in account["builtins"])
+        prefs = view["rules"]
+        topic = prefs["topics"]["paper"]
+        topic.update(any=["界面热导"], exclude=["综述"], must=["SiC"])
+        await self.api.post("/api/rules", json=prefs)
+        titles = ["SiC 热边界热导", "SiC 界面热导综述", "界面热导", "无关", "SiC 界面热导会议通知",
+                  "【招聘】SiC 界面热导", "SiC 界面热导培训班", "SiC 界面热导限时优惠"]
+        rows = [dict(type="clue", title=t, url=f"https://mp.weixin.qq.com/s/{i:022d}",
+                     date=self.at.date().isoformat(), summary="SiC 界面热导") for i, t in enumerate(titles)]
+        payload = dict(feed=feed, topic="paper")
+        with patch.object(wxfeeds, "fetch_feed", side_effect=OSError("offline")):
+            self.assertEqual((await self.api.post(follow, json=payload)).status_code, 400)
+            with s.db() as c:
+                self.assertEqual(wxfeeds.subscriptions(c, 1), [])
+        with patch.object(wxfeeds, "fetch_feed", return_value=rows) as fetch:
+            result = (await self.api.post(follow, json=payload)).json()
+            self.assertEqual((result["count"], result["matched"]), (len(rows), 1))
+            self.assertEqual((await self.api.post(follow, json=payload)).status_code, 400)
+            fetch.assert_called_once()
+        items = (await self.api.get("/api/dashboard")).json()["items"]
+        self.assertEqual([x["title"] for x in items if x["libraryMatch"]], titles[:1])
+        doc, = [x for x in items if x["wxMatch"]]
+        self.assertIn("界面热导", doc["wxReason"])
+        await self.api.post(f"/api/wechat/mark/{doc['id']}?hide=1")
+        self.assertFalse(any(x["wxMatch"] for x in (await self.api.get("/api/dashboard")).json()["items"]))
+        await self.api.post(f"/api/wechat/mark/{doc['id']}?hide=0")
+        topic.update(any=[], must=[])
+        await self.api.post("/api/rules", json=prefs)
+        self.assertFalse(any(x["wxMatch"] for x in (await self.api.get("/api/dashboard")).json()["items"]))
+
+    async def test_library_keeps_user_choices_without_daily_quota_or_unrelated_feeds(self):
+        await self.open_app()
+        with s.db() as c:
+            project = server.research_projects.save(c, None, "项目", ["SiC"])
+            prefs = s.rules(c, 1)
+            prefs["topics"]["paper"].update(any=["SiC", "界面热导"], limit=1)
+            s.save_rules(c, 1, prefs)
+            for i, title in enumerate(["无关论文", "SiC 研究", "SiC 热边界热导", "手动收录", "读过",
+                                       "收藏", "想读", "SiC 不感兴趣", "手动分组", "RIS 导入"]):
+                source = {3: "manual:1", 9: "ris"}.get(i, "npj")
+                obj = dict(type="paper", title=title, date=self.at.date().isoformat(), journal="SiC")
+                doc = s.put(c, obj, int(i in (3, 9)), source)
+                if action := {4: "read", 5: "save", 6: "want", 7: "dismiss"}.get(i):
+                    c.execute("INSERT INTO activities VALUES(?,?,?,?)", (1, doc, action, s.stamp()))
+                if i == 8:
+                    c.execute("INSERT INTO paper_projects(doc,project) VALUES(?,?)", (doc, project))
+        view = (await self.api.get("/api/dashboard")).json()
+        self.assertEqual(len(view["items"]), 10)
+        self.assertEqual({x["title"] for x in view["items"] if not x["libraryMatch"]}, {"无关论文", "SiC 不感兴趣"})
+        first = next(x for x in view["items"] if x.get("libraryRank") == 0)
+        self.assertEqual(first["title"], "SiC 热边界热导")
+        self.assertIn("界面热导", first["libraryReason"])
 
     async def test_team_and_external_features_are_blocked_for_personal_admin(self):
         await self.open_app()

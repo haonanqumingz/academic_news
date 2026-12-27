@@ -209,10 +209,15 @@ def init():
                 (code, int(code not in ("delivery", "bot", "summary"))),
             )
         if PERSONAL:
+            c.execute("""CREATE TABLE IF NOT EXISTS personal_wx_rss(
+                feed TEXT PRIMARY KEY, url TEXT NOT NULL UNIQUE, biz TEXT NOT NULL)""")
             c.executemany("INSERT OR IGNORE INTO switches(code,enabled) VALUES(?,1)",
                           [("adaptive",), ("semantic",), ("explore",)])
             c.execute("""CREATE TABLE IF NOT EXISTS research_projects(
                 id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, terms TEXT NOT NULL)""")
+            if not any(r[1] == "weight" for r in c.execute("PRAGMA table_info(research_projects)")):
+                c.execute("""ALTER TABLE research_projects ADD COLUMN weight
+                          INTEGER NOT NULL DEFAULT 1 CHECK(weight BETWEEN 1 AND 10)""")
             # An explicit NULL means "keep ungrouped". No row means auto-classify.
             c.execute("""CREATE TABLE IF NOT EXISTS paper_projects(
                 doc INTEGER PRIMARY KEY REFERENCES docs(id) ON DELETE CASCADE,
@@ -224,6 +229,15 @@ def init():
             c.execute("""CREATE TABLE IF NOT EXISTS zotero_profile(
                 uid INTEGER PRIMARY KEY CHECK(uid=1), enabled INTEGER NOT NULL, profile TEXT NOT NULL)""")
             c.execute("CREATE TABLE IF NOT EXISTS ablesci_checkins(day TEXT PRIMARY KEY)")
+            c.execute("""CREATE TABLE IF NOT EXISTS mobile_push_history(
+                id INTEGER PRIMARY KEY, date TEXT NOT NULL, daily INTEGER, state TEXT NOT NULL,
+                UNIQUE(date,daily))""")
+            c.execute("""CREATE TABLE IF NOT EXISTS mobile_outbox(
+                date TEXT PRIMARY KEY, authorization TEXT NOT NULL, due TEXT NOT NULL,
+                failures INTEGER NOT NULL DEFAULT 0, cache TEXT, detail TEXT NOT NULL DEFAULT '')""")
+            c.execute("""CREATE TABLE IF NOT EXISTS daily_guides(
+                period TEXT NOT NULL, doc INTEGER NOT NULL REFERENCES docs(id) ON DELETE CASCADE,
+                source TEXT NOT NULL, note TEXT NOT NULL, PRIMARY KEY(period,doc))""")
             c.execute("""CREATE TABLE IF NOT EXISTS ablesci_requests(
                 doc INTEGER PRIMARY KEY REFERENCES docs(id) ON DELETE CASCADE,
                 state TEXT NOT NULL, updated TEXT NOT NULL)""")
@@ -292,6 +306,8 @@ def clean(item):
         ).items()
     }
     obj["url"] = url(item.get("url", ""))[:3000]
+    if item.get("abstract_source") == "OpenAlex":
+        obj["abstract_source"] = "OpenAlex"
     img = url(item.get("image", ""))[:1000]
     if img.startswith("http://"):
         img = "https://" + img[7:]
@@ -327,6 +343,20 @@ def put(c, item, owner, code):
     canonical = key(obj)
     c.execute("INSERT OR IGNORE INTO docs(canonical) VALUES(?)", (canonical,))
     doc = c.execute("SELECT id FROM docs WHERE canonical=?", (canonical,)).fetchone()[0]
+    # A transient metadata-only response must not discard a verified public abstract.
+    if (PERSONAL and owner == 0 and code in SOURCES and SOURCES[code][3] != "wechat"
+            and obj.get("doi") and obj["type"] == "paper"
+            and (not obj.get("excerpt") or obj.get("evidence") in ("仅题录", "订阅描述"))):
+        previous = c.execute("SELECT payload FROM evidence WHERE doc=? AND owner=0 AND source=?",
+                             (doc, code)).fetchone()
+        if previous:
+            old = json.loads(previous[0])
+            if (old.get("doi") == obj["doi"] and old.get("title") == obj["title"]
+                    and old.get("evidence") == "论文摘要" and old.get("excerpt") and not old.get("generated")):
+                obj.update(excerpt=old["excerpt"], evidence="论文摘要")
+                if old.get("abstract_source"):
+                    obj["abstract_source"] = old["abstract_source"]
+                obj["tags"] = tags(obj)
     c.execute(
         """INSERT INTO evidence VALUES(?,?,?,?,?) ON CONFLICT(doc,owner,source)
                  DO UPDATE SET payload=excluded.payload WHERE payload!=excluded.payload""",

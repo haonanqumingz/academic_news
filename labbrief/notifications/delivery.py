@@ -123,7 +123,8 @@ def plan(c, uid, kind, at, *, catchup=False):
     else:
         # A local edition is already read in the web channel, but should never
         # suppress the first real WeCom notification when that is enabled.
-        omit = set() if outbound else editions.included(c, uid)
+        # Personal selection already applies the same 21-day cooldown as the preview.
+        omit = set() if outbound or s.PERSONAL else editions.included(c, uid)
         for row in c.execute(
             """SELECT ids FROM deliveries WHERE kind='daily' AND uid=?
             AND state IN ('accepted','uncertain','sending','covered')""",
@@ -156,7 +157,7 @@ def plan(c, uid, kind, at, *, catchup=False):
                     ),
                 )
                 omit.update(covered)
-        items = editor.selection(c, uid, pref, omit=omit)[0]
+        items = editor.selection(c, uid, pref, omit=omit, day=at.date())[0]
         if s.PERSONAL and not items:
             # Leave today open for a later successful sync on an empty or offline installation.
             return []
@@ -177,6 +178,8 @@ def plan(c, uid, kind, at, *, catchup=False):
     )
     if kind == "daily" and items:
         editor.record_memory(c, uid, items, period=date)
+        if s.PERSONAL and uid == 1 and any(s.reading_paper(item) for item in items):
+            mobile_push.queue_daily(c, date)
     cards = bool(uid and kind == "daily" and pref["cards"] and outbound and s.enabled(c, "favorites"))
     parts = list(
         split(items, kind, date, cards, dedupe_note=dedupe_note, rejected_notes=rejected_notes)
@@ -333,6 +336,8 @@ async def deliver(uid, kind, at, transport):
 async def tick(at, transport=None):
     if transport is None:
         from labbrief.notifications.wecom import send as transport
+    if s.PERSONAL:
+        await asyncio.to_thread(mobile_push.resume_pending, at)
     with s.db() as c:
         ids = [
             u[0]
@@ -362,12 +367,40 @@ async def tick(at, transport=None):
 
 async def refresh():
     try:
-        await asyncio.to_thread(editor.refresh)
+        if not await asyncio.to_thread(editor.refresh):
+            return  # The active collection owns catch-up.
         await asyncio.to_thread(editor.enrich)
-        if s.PERSONAL:
-            await asyncio.to_thread(catch_up)
     except Exception as exc:
         log.warning("Collection incomplete (%s)", type(exc).__name__)
+    if s.PERSONAL:
+        # A failed optional analysis must not prevent a local daily edition.
+        try:
+            await asyncio.to_thread(catch_up)
+        except Exception as exc:
+            log.warning("Personal catch-up interrupted (%s)", type(exc).__name__)
+
+
+def retry_morning_sources(at):
+    """One retry for failed 07:30 paper feeds, including a wake before the digest."""
+    clock = at.strftime("%H:%M")
+    if not s.PERSONAL or not "07:50" <= clock < "09:00":
+        return
+    date = at.date().isoformat()
+    with s.db() as c:
+        prefs = s.rules(c, 1)
+        if not prefs["daily"] or clock >= prefs["time"] or not prefs["topics"]["paper"]["enabled"]:
+            return
+        active = s.modules(c)
+        failed = [
+            code for (code,) in c.execute(
+                "SELECT code FROM health WHERE error IS NOT NULL AND attempted>=? AND attempted<?",
+                (date + "T07:30", date + "T07:50"),
+            )
+            if code in s.SOURCES and active.get(code) and active.get("paper")
+            and s.SOURCES[code][1] == "paper" and s.SOURCES[code][3] != "wechat"
+        ]
+    if failed:
+        editor.refresh(failed)
 
 
 def catch_up(at=None):
@@ -391,6 +424,8 @@ def catch_up(at=None):
                         new_daily = True
     if new_daily:
         mobile_push.auto_daily(at.date().isoformat())
+    elif s.PERSONAL:
+        mobile_push.resume_pending(at)
 
 
 async def resume_demo(at):
@@ -402,6 +437,8 @@ async def resume_demo(at):
     with s.db() as c:
         active = s.modules(c)
         stamps = dict(c.execute("SELECT code,attempted FROM health"))
+        awaiting_daily = (s.PERSONAL and clock >= "07:30" and s.rules(c, 1)["daily"]
+                          and not editions.recorded(c, 1, at.date().isoformat(), "daily"))
     cutoff = at.date().isoformat() + ("T09:00" if clock >= "09:00" else "T07:30")
     behind = any(
         active[code] and active[topic] and (stamps.get(code) or "") < cutoff
@@ -410,7 +447,22 @@ async def resume_demo(at):
     # A new personal installation starts offline until the user syncs or a scheduled slot arrives.
     if clock >= "07:30" and behind and (not s.PERSONAL or stamps or clock in ("07:30", "09:00")):
         await refresh()
+    elif s.PERSONAL:
+        # A shutdown after the journal collection can leave just the
+        # subscribed feeds behind. Refresh those before planning the issue.
+        if awaiting_daily and not editor.lock.locked():
+            from labbrief.feeds import wxfeeds
+
+            await asyncio.to_thread(wxfeeds.refresh_all, since=cutoff)
+        await asyncio.to_thread(retry_morning_sources, at)
     await asyncio.to_thread(catch_up, at)
+    await tick(at)
+
+
+async def _scheduled_tick(at, collection):
+    # A slow morning sync or a late wake may overlap the delivery minute.
+    if collection and not collection.done():
+        await asyncio.wait({collection}, timeout=120)
     await tick(at)
 
 
@@ -420,6 +472,7 @@ async def worker():
         c.execute("UPDATE deliveries SET state='cancelled' WHERE state='queued'")
     last = None
     jobs = set()
+    collection = None
     try:
         while True:
             at = s.now().replace(second=0, microsecond=0)
@@ -427,13 +480,19 @@ async def worker():
                 missed = last is None or at - last > dt.timedelta(minutes=1)
                 last = at
                 if missed and (s.DEMO or os.getenv("LAB_WEB_CATCHUP") == "1"):
-                    work = [resume_demo(at)]
+                    work = [asyncio.create_task(resume_demo(at))]
+                    if s.PERSONAL:
+                        collection = work[0]
                 else:
-                    work = [tick(at)]
+                    work = []
                     if at.strftime("%H:%M") in ("07:30", "09:00"):
-                        work.append(refresh())
-                for coro in work:
-                    job = asyncio.create_task(coro)
+                        collection = asyncio.create_task(refresh())
+                        work.append(collection)
+                    elif s.PERSONAL and at.strftime("%H:%M") == "07:50":
+                        collection = asyncio.create_task(asyncio.to_thread(retry_morning_sources, at))
+                        work.append(collection)
+                    work.append(asyncio.create_task(_scheduled_tick(at, collection if s.PERSONAL else None)))
+                for job in work:
                     jobs.add(job)
                     job.add_done_callback(jobs.discard)
             await asyncio.sleep(5)

@@ -1,5 +1,6 @@
 """Only operator-configured public sources are fetched. Submissions are never crawled."""
 
+import base64
 import datetime as dt
 import html
 import json
@@ -7,13 +8,15 @@ import os
 import re
 import threading
 import time
+import unicodedata
 from email.utils import parsedate_to_datetime
-from urllib.parse import quote, unquote, urljoin, urlsplit
+from itertools import islice
+from urllib.parse import quote, unquote, unquote_plus, urlencode, urljoin, urlsplit
 
 import requests
 from defusedxml import ElementTree as XML
 
-from labris import dois, url
+from labris import dois, key, url
 
 CN = dt.timezone(dt.timedelta(hours=8))
 WX = "https://raw.githubusercontent.com/osnsyc/Wechat-Scholar/main/channels/"
@@ -37,6 +40,44 @@ OPENALEX_ENDPOINT = (
     f"&filter=primary_location.source.issn:{OPENALEX_ISSNS},has_abstract:true,type:article|review"
     "&sort=publication_date:desc&per-page=30"
 )
+
+# Fixed public searches only. Never substitute profile, reading or project text.
+# Keep the old page budgets (40 and 30) across separate topic queries so high
+# volume methods papers cannot fill the entire feed before local ranking.
+_ARXIV_CATEGORIES = (
+    "(cat:cond-mat.mtrl-sci OR cat:cond-mat.mes-hall OR cat:physics.app-ph OR cat:physics.chem-ph)"
+)
+_PERSONAL_ARXIV = (
+    ("界面与声子", 16, _ARXIV_CATEGORIES + ' AND (all:"thermal boundary conductance"'
+     ' OR all:"thermal boundary resistance" OR all:"interfacial thermal conductance"'
+     ' OR all:"interfacial thermal resistance" OR all:"interface thermal conductance"'
+     ' OR all:"interface thermal resistance" OR all:"Kapitza resistance"'
+     ' OR all:"phonon transmission" OR all:"phonon transport" OR all:"phonon scattering")'),
+    ("硅与器件", 12, _ARXIV_CATEGORIES + ' AND (all:"Si/SiC" OR all:"silicon on silicon carbide"'
+     ' OR ((all:SiC OR all:"silicon carbide") AND (all:interface OR all:thermal OR all:phonon))'
+     ' OR ((all:"self-heating" OR all:electrothermal) AND (all:MOSFET OR all:transistor'
+     ' OR all:semiconductor OR all:HEMT OR all:TCAD)))'),
+    ("材料计算", 12, unquote_plus(ARXIV_QUERY)),
+)
+# Include PRB, TED, APL, JAP, IJHMT, ACS AMI and IEEE Electron Device Letters.
+_PERSONAL_ISSNS = OPENALEX_ISSNS + (
+    "|2469-9950|0018-9383|0003-6951|0021-8979|0017-9310|1944-8244|0741-3106"
+)
+# At most five Boolean operators per query under OpenAlex's keyless rate limits.
+_PERSONAL_OPENALEX = (
+    ("界面热输运", 6, '"thermal boundary conductance" OR "thermal boundary resistance"'
+     ' OR "interfacial thermal conductance" OR "interfacial thermal resistance"'
+     ' OR "Kapitza resistance" OR "Kapitza conductance"'),
+    ("硅与碳化硅", 6, '"Si/SiC" OR "silicon on silicon carbide" OR '
+     '((SiC OR "silicon carbide") AND (interface OR phonon))'),
+    ("声子", 6, '"phonon transport" OR "phonon transmission" OR "phonon scattering"'
+     ' OR "lattice thermal conductivity" OR "phonon thermal conductivity"'),
+    ("器件自热", 6, '("self-heating" OR electrothermal)'
+     ' AND (transistor OR semiconductor OR MOSFET OR HEMT)'),
+    ("材料计算", 6, '"interatomic potential" OR "machine learning potential" OR "force field"'
+     ' OR MLIP OR "molecular dynamics" OR "density functional"'),
+)
+
 # display name, topic, endpoint, protocol
 SOURCES = {
     "arxiv": ("arXiv · 材料与力场前沿", "paper", ARXIV_ENDPOINT, "arxiv"),
@@ -50,12 +91,20 @@ SOURCES = {
     "wxmse": ("材料科学与工程", "paper", WX + "gh_3ac945bf7902.xml", "wechat"),
     "wxai": ("机器之心", "ai", WX + "gh_dbc0a5474692.xml", "wechat"),
 }
+if os.getenv("LAB_MODE") == "personal":
+    SOURCES.update({
+        "wxnewmat": ("今日新材料", "paper", WX + "gh_d06fa4463e84.xml", "wechat"),
+        "wxnano": ("NanoResearch", "paper", WX + "gh_3ceb998c0ff7.xml", "wechat"),
+        "wxdiel": ("电介质Dielectrics", "paper", WX + "gh_b4c54ded9057.xml", "wechat"),
+        "wxmicro": ("研精究微", "paper", WX + "gh_aa9ac0a3a412.xml", "wechat"),
+    })
 JOURNALS = {
     "crossref": ("npj Computational Materials", "2057-3960"),
     "jctc": ("Journal of Chemical Theory and Computation", "1549-9618"),
     "prb": ("Physical Review B", "2469-9950"),
     "jcp": ("The Journal of Chemical Physics", "0021-9606"),
 }
+_RSS_JOURNALS = {"npj": "2057-3960", "nmat": "1476-1122"}
 if os.getenv("LAB_MODE") == "personal":
     JOURNALS.update(
         ted=("IEEE Transactions on Electron Devices", "0018-9383"),
@@ -71,6 +120,8 @@ for code, (journal, issn) in JOURNALS.items():
 
 _crossref_lock = threading.Lock()
 _next_request = 0.0
+_arxiv_lock = threading.Lock()
+_next_arxiv_request = 0.0
 
 
 def request_crossref(endpoint):
@@ -82,6 +133,17 @@ def request_crossref(endpoint):
             return json.loads(fetch(endpoint))["message"]
         finally:
             _next_request = time.monotonic() + 1
+
+
+def _request_arxiv(endpoint):
+    """arXiv legacy API requires a single connection and a three-second interval."""
+    global _next_arxiv_request
+    with _arxiv_lock:
+        time.sleep(max(0, _next_arxiv_request - time.monotonic()))
+        try:
+            return fetch(endpoint)
+        finally:
+            _next_arxiv_request = time.monotonic() + 3
 
 
 TAGS = {
@@ -129,13 +191,13 @@ def publication_time(value):
         return dateval(value)
 
 
-def latest_wechat(items):
+def latest_wechat(items, limit=WX_LIMIT):
     """Cap unique articles, including feeds that are oldest-first or repeat links."""
     newest = sorted(items, key=lambda r: r.get("published") or r["date"], reverse=True)
     unique = {}
     for row in newest:
         unique.setdefault(row["url"], row)
-        if len(unique) == WX_LIMIT:
+        if len(unique) == limit:
             break
     return list(unique.values())
 
@@ -220,10 +282,10 @@ def crossref(row):
     )
 
 
-def fetch(endpoint):
+def fetch(endpoint, *, timeout=(6, 22)):
     with requests.get(
         endpoint,
-        timeout=(6, 22),
+        timeout=timeout,
         stream=True,
         headers={"User-Agent": "LabBrief/1.0 (research journal reader)"},
     ) as r:
@@ -334,6 +396,8 @@ def _decode_openalex_abstract(inv):
 
 def arxiv_feed(body, name, topic):
     root = XML.fromstring(body)
+    if root.tag.split("}")[-1] != "feed":
+        raise ValueError("arXiv 未返回 Atom 订阅源")
     for node in root:
         if node.tag.split("}")[-1] != "entry":
             continue
@@ -358,6 +422,8 @@ def arxiv_feed(body, name, topic):
                         val = plain("".join(sub.itertext()))
                         if val:
                             authors.append(val)
+        if re.match(r"https?://(?:export\.)?arxiv\.org/api/errors(?:#|$)", link, re.I):
+            raise ValueError("arXiv 查询错误")
         if not title or not link:
             continue
         m = re.search(r"arxiv\.org/abs/([0-9]{4}\.[0-9]{4,5})", link, re.I)
@@ -382,8 +448,13 @@ def arxiv_feed(body, name, topic):
 
 
 def openalex_feed(body, name, topic):
-    data = json.loads(body)
-    for row in data.get("results") or []:
+    yield from _openalex_rows(json.loads(body).get("results") or [], name, topic)
+
+
+def _openalex_rows(rows, name, topic):
+    for row in rows:
+        if row.get("is_retracted"):
+            continue
         title = plain(row.get("title") or row.get("display_name") or "")
         if not title:
             continue
@@ -422,6 +493,72 @@ def openalex_feed(body, name, topic):
         )
 
 
+def _openalex_batch(filters, fields, limit, **options):
+    params = {"filter": filters, "select": fields, "per_page": limit, **options}
+    body = fetch("https://api.openalex.org/works?" + urlencode(params), timeout=(3, 7))
+    data = json.loads(body)
+    if not isinstance(data, dict) or not isinstance(data.get("results"), list):
+        raise ValueError("OpenAlex 未返回检索结果")
+    return [row for row in data["results"][:limit] if isinstance(row, dict)]
+
+
+def _journal_fallback(code, name):
+    """Use a journal query, not a second copy of the npj Crossref subscription."""
+    today = dt.datetime.now(CN).date()
+    since = today - dt.timedelta(days=30)
+    if code in JOURNALS:
+        name, issn = JOURNALS[code]
+    else:
+        issn = _RSS_JOURNALS[code]
+    rows = _openalex_batch(
+        f"primary_location.source.issn:{issn},from_publication_date:{since},"
+        f"to_publication_date:{today},has_abstract:true,type:article|review,is_retracted:false",
+        "title,doi,abstract_inverted_index,publication_date,primary_location,authorships,is_retracted",
+        30, sort="publication_date:desc",
+    )
+    journal = (r for r in rows if issn in (
+        ((r.get("primary_location") or {}).get("source") or {}).get("issn") or []
+    ))
+    return [
+        dict(item, journal=name, abstract_source="OpenAlex")
+        for item in _openalex_rows(journal, "OpenAlex · " + name, "paper")
+        if item["doi"] and item["excerpt"] and since.isoformat() <= item["date"] <= today.isoformat()
+    ]
+
+
+def _title_text(title):
+    return re.sub(r"[\W_]+", "", unicodedata.normalize("NFKC", plain(title)).casefold())
+
+
+def _complete_abstracts(items):
+    """One optional batch per fixed public feed. Never consult the personal library."""
+    pending = {}
+    for item in items:
+        doi = item.get("doi") or ""
+        if (item.get("type") == "paper" and item.get("evidence") in ("仅题录", "订阅描述")
+                and not item.get("private") and not item.get("has_private")
+                and doi and len(doi) <= 100 and dois(doi) == [doi]):
+            pending[doi] = item
+    if not pending:
+        return
+    try:
+        rows = _openalex_batch(
+            "doi:" + "|".join(pending), "doi,title,abstract_inverted_index,is_retracted", len(pending)
+        )
+    except (OSError, ValueError):
+        return  # Optional metadata failure must not discard a successful journal refresh.
+    for row in rows:
+        doi = str(row.get("doi") or "").lower().removeprefix("https://doi.org/")
+        item = pending.get(doi)
+        if not item or row.get("is_retracted") or not row.get("title"):
+            continue
+        if _title_text(row["title"]) != _title_text(item["title"]):
+            continue
+        abstract = _decode_openalex_abstract(row.get("abstract_inverted_index"))
+        if abstract:
+            item.update(excerpt=abstract[:8000], evidence="论文摘要", abstract_source="OpenAlex")
+
+
 def fetch_openalex_abstract(doi):
     """Fetch a paper's abstract via the free public OpenAlex API when Crossref omits it."""
     doi = str(doi or "").strip()
@@ -442,10 +579,95 @@ def resolve(doi):
     return item
 
 
+class _PartialFeed(list):
+    """Keep list compatibility and report missing groups alongside usable rows."""
+
+    def __init__(self, items, warnings):
+        super().__init__(items)
+        self.warning = "部分检索未完成 · " + "、".join(warnings)
+
+
+def _personal_feed(name, topic, kind):
+    groups = _PERSONAL_ARXIV if kind == "arxiv" else _PERSONAL_OPENALEX
+    today = dt.datetime.now(CN).date()
+    since = today - dt.timedelta(days=14)
+    unique, warnings = {}, []
+    failure = None
+    for label, limit, query in groups:
+        try:
+            if kind == "arxiv":
+                endpoint = "https://export.arxiv.org/api/query?" + urlencode({
+                    "search_query": query, "sortBy": "submittedDate",
+                    "sortOrder": "descending", "max_results": limit,
+                })
+                rows = arxiv_feed(_request_arxiv(endpoint), name, topic)
+            else:
+                endpoint = "https://api.openalex.org/works?" + urlencode({
+                    "search.title_and_abstract": query,
+                    "filter": (
+                        f"from_publication_date:{since},to_publication_date:{today},"
+                        f"primary_location.source.issn:{_PERSONAL_ISSNS},"
+                        "has_abstract:true,type:article|review,is_retracted:false"
+                    ),
+                    "sort": "publication_date:desc",
+                    "per_page": limit,
+                })
+                data = json.loads(fetch(endpoint))
+                if not isinstance(data, dict) or not isinstance(data.get("results"), list):
+                    raise ValueError("OpenAlex 未返回检索结果")
+                if (data.get("meta") or {}).get("timed_out"):
+                    warnings.append(label + " 超时")
+                    failure = TimeoutError()
+                rows = _openalex_rows(data["results"], name, topic)
+            for row in islice(rows, limit):
+                ident = key(row)
+                if ident not in unique or len(row["excerpt"]) > len(unique[ident]["excerpt"]):
+                    unique[ident] = row
+        except (OSError, ValueError, XML.ParseError, TypeError, AttributeError) as exc:
+            # Keep status codes, never remote error text, response bodies or URLs.
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+            warnings.append(label + " " + (f"HTTP {status}" if status else type(exc).__name__))
+            failure = exc
+            if status in (401, 403, 429, 503):
+                break
+    if not unique:
+        if failure:
+            raise failure
+        raise ValueError("未取得有效条目")
+    items = sorted(unique.values(), key=lambda item: item["date"], reverse=True)
+    return _PartialFeed(items, warnings) if warnings else items
+
+
+def wechat_data(path):
+    """Fetch the same public repository file via GitHub Contents on a transient raw host failure."""
+    if not re.fullmatch(r"channels\.json|channels/(?:gh_[0-9a-f]{12}|wxid_[0-9]{13})\.xml", path):
+        raise ValueError("无效的微信订阅文件")
+    try:
+        return fetch(WX.removesuffix("channels/") + path)
+    except (requests.ConnectionError, requests.Timeout, requests.HTTPError) as exc:
+        if isinstance(exc, requests.HTTPError) and getattr(exc.response, "status_code", 0) < 500:
+            raise
+        data = json.loads(fetch("https://api.github.com/repos/osnsyc/Wechat-Scholar/contents/" + path))
+        if data.get("encoding") != "base64" or not isinstance(data.get("content"), str):
+            raise ValueError("微信订阅备用来源未返回文件")
+        return base64.b64decode("".join(data["content"].split()), validate=True)
+
+
 def read_source(code):
     name, topic, endpoint, kind = SOURCES[code]
+    personal = os.getenv("LAB_MODE") == "personal"
+    if kind in ("arxiv", "openalex") and personal:
+        return _personal_feed(name, topic, kind)
     if kind == "crossref":
-        payload = request_crossref(endpoint)
+        try:
+            payload = request_crossref(endpoint)
+        except (OSError, ValueError):
+            if not personal:
+                raise
+            fallback = _journal_fallback(code, name)
+            if not fallback:
+                raise
+            return fallback
         issn = JOURNALS[code][1]
         items = [
             dict(crossref(row), source=name)
@@ -462,13 +684,33 @@ def read_source(code):
         since = (dt.datetime.now(CN).date() - dt.timedelta(days=14)).isoformat()
         target = endpoint.replace("filter=", f"filter=from_publication_date:{since},", 1)
         items = list(openalex_feed(fetch(target), name, topic))
+    elif kind == "wechat":
+        data = wechat_data("channels/" + endpoint.removeprefix(WX))
+        items = list(rss(data, name, topic, kind))
+        if personal and topic == "paper":
+            from labbrief.feeds.wxfeeds import article_link
+
+            for item in items:
+                item["url"] = article_link(item["url"])
+            items = [item for item in items if item["url"]]
     else:
-        items = list(rss(fetch(endpoint), name, topic, kind))
+        try:
+            items = list(rss(fetch(endpoint), name, topic, kind))
+            if not items:
+                raise ValueError("未取得有效条目")
+        except (OSError, ValueError, XML.ParseError):
+            if not personal or code not in _RSS_JOURNALS:
+                raise
+            items = _journal_fallback(code, name)
     if not items:
         raise ValueError("未取得有效条目")
     if kind == "wechat":
-        return latest_wechat(items)
-    return sorted(items, key=lambda x: x["date"], reverse=True)[:50]
+        # High-volume accounts can publish ten posts in less than a day.
+        return latest_wechat(items, 50 if personal and topic == "paper" else WX_LIMIT)
+    items = sorted(items, key=lambda x: x["date"], reverse=True)[:50]
+    if personal and topic == "paper" and kind in ("rss", "crossref"):
+        _complete_abstracts(items)
+    return items
 
 
 def main():

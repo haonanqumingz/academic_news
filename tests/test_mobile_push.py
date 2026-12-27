@@ -1,16 +1,20 @@
 """Offline personal mobile delivery tests. Only synthetic keys and fake HTTP replies."""
 
 import datetime as dt
+import json
 import os
+import socket
+import ssl
 import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 from urllib.parse import parse_qs
 
 import mobile_push as push
 from labbrief import config_storage, editions, store as s
+from labbrief.feeds import public_wechat, research_wechat, wxfeeds
 from labbrief.notifications import delivery, mobile_digest
 
 KEY = "SCT123OfflineTestOnly"
@@ -70,6 +74,7 @@ class MobilePushTests(unittest.IsolatedAsyncioTestCase):
             entries = [dict(items[i], summary="Private review", reason="Private project", journal="Hidden",
                             headline="Hidden summary", actions=["Private action"]) for i in ids]
             editions.record(c, 1, "daily", self.at, entries, "web")
+            push.queue_daily(c, self.day)
         return ids
 
     @unittest.skipUnless(sys.platform == "win32", "Windows DPAPI")
@@ -77,13 +82,14 @@ class MobilePushTests(unittest.IsolatedAsyncioTestCase):
         path = config_storage.user_path("mobile_push", 1)
         config_storage.write(path, {"enabled": True, "sendkey": KEY})
         self.assertEqual(push.public_config()["format"], "links")
+        self.assertFalse(push.public_config()["wechatPosts"])
         with patch("labbrief.notifications.mobile_review.review") as review:
             self.issue()
             push.push_today()
             self.assertNotIn("Public Author", self.form()[1])
             self.assertNotIn("12%", self.form()[1])
             review.assert_not_called()
-        for mode in ("digest", "review", "links"):
+        for mode in ("digest", "review", "deepseek", "links"):
             saved = push.configure("", True, mode)
             self.assertEqual(saved["format"], mode)
             self.assertNotIn(KEY, str(saved))
@@ -91,6 +97,202 @@ class MobilePushTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(push.public_config()["format"], mode)
         with self.assertRaises(ValueError):
             push.configure("", True, "unknown")
+        self.assertTrue(push.configure("", True, "deepseek", True)["wechatPosts"])
+        self.assertFalse(push.public_config()["wechatSubscriptions"])
+        self.assertTrue(push.configure("", True, "deepseek", True, True)["wechatSubscriptions"])
+        self.assertNotIn(KEY.encode(), path.read_bytes())
+        with self.assertRaises(ValueError):
+            push.configure("", True, "deepseek", False, True)
+        self.assertFalse(push.configure("", True, "deepseek", False)["wechatPosts"])
+        self.assertFalse(push.public_config()["wechatSubscriptions"])
+
+    def issue_with_posts(self):
+        with s.db() as c:
+            rules = s.rules(c, 1)
+            rules["topics"]["paper"].update(clues=True, any=["热传导"])
+            s.save_rules(c, 1, rules)
+            s.put(c, dict(PAPER, date=self.day, excerpt="Heat flux was measured.", evidence="论文摘要"), 0, "npj")
+            for n, code in enumerate(("wxmat", "wxmse", "wx:personal"), 1):
+                s.put(c, dict(type="clue", topic="paper", date=self.day, title=f"热传导研究 {n}",
+                              source="材料人" if code != "wxmse" else "材料科学与工程",
+                              excerpt="不发送的摘录", url=f"https://mp.weixin.qq.com/s/{n:022d}?scene=23"),
+                      int(code.startswith("wx:")), code)
+            items = list(s.visible(c, 1).values())
+            editions.record(c, 1, "daily", self.at, items, "scheduled")
+            push.queue_daily(c, self.day)
+
+    def test_public_posts_recheck_interests_after_preparing_issue(self):
+        self.issue_with_posts()
+        with s.db() as c:
+            self.assertEqual(len(push.mobile_evidence.public_posts(c, self.day, KEY)), 2)
+            prefs = s.rules(c, 1)
+            prefs["topics"]["paper"]["exclude"] = ["热传导"]
+            s.save_rules(c, 1, prefs)
+            self.assertEqual(push.mobile_evidence.public_posts(c, self.day, KEY), [])
+
+    def subscribed_issue(self):
+        with s.db() as c:
+            rules = s.rules(c, 1)
+            rules["topics"]["paper"].update(clues=True, any=["界面热导", "SiC"], limit=1)
+            s.save_rules(c, 1, rules)
+            s.put(c, dict(PAPER, date=self.day, excerpt="Public abstract", evidence="论文摘要"), 0, "npj")
+        for n, feed in enumerate(research_wechat.NAMES, 1):
+            row = dict(type="clue", topic="paper", date=self.day, title=f"SiC 界面热导 {n}",
+                       excerpt="不会外发的摘录", url=f"https://mp.weixin.qq.com/s/{n:022d}?scene=3")
+            extra = [dict(row, title="广告", url="https://mp.weixin.qq.com/s/" + "d"*22),
+                     dict(row, date="", url="https://mp.weixin.qq.com/s/" + "e"*22),
+                     dict(row, title="SiC 界面热导培训班", url="https://mp.weixin.qq.com/s/" + "t"*22)]
+            with patch.object(wxfeeds, "fetch_feed", return_value=[row, *extra]):
+                wxfeeds.change(1, feed, "follow", "paper")
+        with s.db() as c:
+            self.assertTrue(delivery.plan(c, 1, "daily", self.at))
+            entries = json.loads(c.execute("SELECT entries FROM editions").fetchone()[0])
+            self.assertEqual({x["wxFeed"] for x in entries if x.get("wx")}, set(research_wechat.NAMES))
+
+    @patch("mobile_push._preferences", return_value=(KEY, True, "deepseek"))
+    def test_subscriptions_share_one_daily_message_without_entering_model(self, prefs):
+        self.subscribed_issue()
+        with (patch.object(push, "_posts_enabled", return_value=True),
+              patch.object(push.mobile_review, "_deepseek", return_value="{}") as model):
+            push.auto_daily(self.day)
+            push.auto_daily(self.day)
+        self.conn.request.assert_called_once()
+        model.assert_called_once()
+        self.assertEqual(len(json.loads(model.call_args.args[1])), 1)
+        self.assertNotIn("界面热导", model.call_args.args[1])
+        title, body = self.form()
+        self.assertIn("推文 2 篇", title)
+        self.assertEqual(body.count("https://mp.weixin.qq.com/s/"), 2)
+        for name in research_wechat.NAMES.values():
+            self.assertIn(name, body)
+        for text in ("不会外发的摘录", "培训班", "scene=", "scholar-friends-index", KEY):
+            self.assertNotIn(text, body)
+
+    @patch("mobile_push._preferences", return_value=(KEY, True, "links"))
+    def test_unsubscribe_or_hide_during_connection_excludes_private_feeds(self, prefs):
+        self.subscribed_issue()
+        def revoke():
+            wxfeeds.change(1, "scholar-friends-index", "remove", "")
+            with s.db() as c:
+                c.execute("""INSERT INTO wx_marks SELECT 1,doc,1 FROM evidence
+                             WHERE source='wx:computational-materials-index'""")
+        self.conn.connect.side_effect = revoke
+        with patch.object(push, "_posts_enabled", return_value=True):
+            push.auto_daily(self.day)
+        self.assertIn("SiC transport", self.form()[1])
+        self.assertNotIn("公众号精选", self.form()[1])
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows DPAPI")
+    def test_old_posts_grant_does_not_authorize_subscriptions_and_revocation_keeps_papers(self):
+        config_storage.write(push._path(), {"sendkey": KEY, "enabled": True, "wechatPosts": True})
+        self.assertFalse(push.public_config()["wechatSubscriptions"])
+        self.subscribed_issue()
+        push.configure("", True, "links", True, True)
+        self.conn.connect.side_effect = lambda: push.configure("", True, "links", True, False)
+        push.auto_daily(self.day)
+        self.conn.request.assert_called_once()
+        self.assertIn("SiC transport", self.form()[1])
+        self.assertNotIn("公众号精选", self.form()[1])
+
+    def test_only_current_public_rss_and_catalog_metadata_can_leave(self):
+        feed = next(f for f in wxfeeds.account_ids() if f not in wxfeeds.builtins({}))
+        name = wxfeeds.catalog()[feed]
+        url = "https://public.example.org/thermal.xml"
+        row = dict(type="clue", topic="paper", title="SiC 声子研究", date=self.day,
+                   url="https://mp.weixin.qq.com/s/" + "r"*22)
+        with patch.object(public_wechat, "_read", return_value=("材料快讯", "", [row])):
+            public_wechat.subscribe(url)
+        with patch.object(wxfeeds, "fetch_feed", return_value=[
+                dict(row, title="SiC 界面研究", url=row["url"][:-1] + "b")]):
+            wxfeeds.change(1, feed, "follow", "paper")
+        with s.db() as c:
+            rules = s.rules(c, 1)
+            rules["topics"]["paper"].update(clues=True, any=["SiC"])
+            s.save_rules(c, 1, rules)
+            for i, source in enumerate(("bookmark", "wechrss-legacy", "rss-no-registration")):
+                c.execute("INSERT INTO wx_subs(uid,feed,name,topic) VALUES(1,?,'不应外发','paper')", (source,))
+                s.put(c, dict(row, title=f"SiC 私人条目 {i}", source="不应外发", url=row["url"][:-1]+str(i)),
+                      1, "wx:" + source)
+            editions.record(c, 1, "daily", self.at, list(s.visible(c, 1).values()), "web")
+            def selected():
+                return push.mobile_evidence.public_posts(c, self.day, KEY, subscriptions=True)
+            self.assertEqual(push.mobile_evidence.public_posts(c, self.day, KEY), [])
+            self.assertEqual({p["source"] for p in selected()}, {name, "材料快讯"})
+            self.assertNotIn(url, str(selected()))
+            rules["topics"]["paper"]["exclude"] = ["SiC"]
+            s.save_rules(c, 1, rules)
+            self.assertEqual(selected(), [])
+            rules["topics"]["paper"]["exclude"] = []
+            s.save_rules(c, 1, rules)
+            c.execute("DELETE FROM personal_wx_rss")
+            self.assertEqual([p["source"] for p in selected()], [name])
+            c.execute("INSERT INTO evidence SELECT doc,1,'manual:1',payload,created FROM evidence WHERE source=?",
+                      ("wx:" + feed,))
+            self.assertEqual(selected(), [])
+
+    async def test_wake_after_journal_refresh_syncs_missing_subscriptions_before_digest(self):
+        at = self.at - dt.timedelta(minutes=4)
+        stamp = self.day + "T07:32:00+08:00"
+        with s.db() as c:
+            c.executemany("INSERT INTO health VALUES(?,?,?,0,NULL)", [(code, stamp, stamp) for code in s.SOURCES])
+            for n, (feed, name) in enumerate(research_wechat.NAMES.items()):
+                c.execute("INSERT INTO wx_subs(uid,feed,name,topic,success) VALUES(1,?,?,'paper',?)",
+                          (feed, name, stamp if n else None))
+        with (patch("labbrief.store.now", return_value=at), patch.object(wxfeeds, "fetch_feed", return_value=[
+                dict(type="clue", title="SiC 进展", url="https://mp.weixin.qq.com/s/" + "z"*22)
+        ]) as fetch):
+            await delivery.resume_demo(at)
+            await delivery.resume_demo(at + dt.timedelta(minutes=1))
+        fetch.assert_called_once_with("scholar-friends-index", None)
+        self.https.assert_not_called()
+
+    @patch("mobile_push._preferences", return_value=(KEY, True, "deepseek"))
+    def test_public_supplement_never_enters_model_or_separate_message(self, prefs):
+        self.issue_with_posts()
+        with (patch.object(push, "_posts_enabled", return_value=True),
+              patch.object(push.mobile_review, "_deepseek", return_value="{}") as model):
+            push.auto_daily(self.day)
+            push.auto_daily(self.day)
+        self.conn.request.assert_called_once()
+        model.assert_called_once()
+        self.assertEqual(len(json.loads(model.call_args.args[1])), 1)
+        self.assertNotIn("热传导研究", model.call_args.args[1])
+        title, body = self.form()
+        self.assertIn("推文 2 篇", title)
+        self.assertIn("公众号精选", body)
+        self.assertIn("材料科学与工程", body)
+        self.assertIn("热传导研究 1", body)
+        self.assertEqual(body.count("https://mp.weixin.qq.com/"), 2)
+        for text in ("热传导研究 3", "不发送的摘录", "scene=", KEY):
+            self.assertNotIn(text, body)
+
+    @patch("mobile_push._preferences", return_value=(KEY, True, "links"))
+    def test_no_public_supplement_without_separate_permission(self, prefs):
+        self.issue_with_posts()
+        push.auto_daily(self.day)
+        self.assertNotIn("公众号精选", self.form()[1])
+
+    @patch("mobile_push._preferences", return_value=(KEY, True, "digest"))
+    def test_public_posts_recheck_mixed_ownership_filter_and_changed_source(self, prefs):
+        self.issue_with_posts()
+        def hide_and_merge():
+            with s.db() as c:
+                c.execute("INSERT INTO wx_marks(uid,doc,hide) VALUES(1,2,1)")
+                c.execute("INSERT INTO evidence SELECT doc,1,'manual',payload,created FROM evidence WHERE doc=3")
+        self.conn.connect.side_effect = hide_and_merge
+        with patch.object(push, "_posts_enabled", return_value=True):
+            push.auto_daily(self.day)
+        self.assertNotIn("公众号精选", self.form()[1])
+        self.assertIn("SiC transport", self.form()[1])
+        with s.db() as c:
+            c.execute("DELETE FROM wx_marks")
+            c.execute("UPDATE evidence SET payload=json_set(payload,'$.title','changed') WHERE doc=2")
+            self.assertEqual(push.mobile_evidence.public_posts(c, self.day, KEY), [])
+
+    def test_long_paper_digest_kept_when_supplement_cannot_fit(self):
+        original = "x" * (mobile_digest.MAX_BYTES - 1)
+        post = dict(title="界面热导", source="材料人", date=self.day, link="https://mp.weixin.qq.com/s/" + "1"*22)
+        self.assertEqual(mobile_digest.append_posts(original, [post]), (original, 0))
 
     @patch("mobile_push._preferences", return_value=(KEY, True, "digest"))
     def test_digest_shows_original_evidence_and_no_private_overlay(self, prefs):
@@ -108,6 +310,17 @@ class MobilePushTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(body.count("https://doi.org/"), 5)
         self.assertEqual(body.count("摘要节选"), 4)
         self.assertIn(r"\[test\]", body)
+
+    def test_local_topics_prefer_specific_evidence_and_distinguish_conductance_and_resistance(self):
+        paper = dict(title="Phonon transport across bonded layers", tags=["分子动力学", "传热"],
+                     abstract="We measure the thermal boundary resistance of these layers.")
+        first = mobile_digest._topics(paper)
+        second = mobile_digest._topics(dict(paper, abstract="We find a higher interfacial thermal conductance."))
+        self.assertEqual((first[0], second[0]), ("界面热阻", "界面热导"))
+        self.assertNotIn("界面热导", first)
+        self.assertNotIn("界面热阻", second)
+        self.assertIn("界面热阻", mobile_digest._comparison([first, second]))
+        self.assertNotIn("界面热阻", mobile_digest._topics(dict(paper, abstract="")))
 
     @patch("mobile_push._preferences", return_value=(KEY, True, "review"))
     def test_reviewed_daily_contains_grounded_findings_and_sends_once(self, prefs):
@@ -137,6 +350,147 @@ class MobilePushTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(text, body)
         self.assertNotIn("95%", body)
         self.assertEqual(body.count("https://doi.org/"), len(ids))
+
+    @patch("mobile_push._preferences", return_value=(KEY, True, "deepseek"))
+    def test_deepseek_sends_only_public_material_and_category_descriptions_once(self, prefs):
+        self.issue()
+        with s.db() as c:
+            rules = s.rules(c, 1)
+            rules["topics"]["paper"]["any"] = ["Si-on-SiC", "GPUMD", "TCAD", "PRIVATE_TERM"]
+            s.save_rules(c, 1, rules)
+        row = dict(heading="界面热导测试", method="进行测量。",
+                   abstract_zh="进行了测量，在 300 K 下提高 12%。",
+                   evidence="We found an increase of 12% at 300 K.",
+                   innovation="发现界面热导提高。", relevance="建议精读，结合 Si/4H-SiC 核对条件。")
+        result = s.pack({"papers": {str(i): row for i in range(1, 6)}})
+        with (patch("labbrief.notifications.mobile_review._deepseek", return_value=result) as model,
+              patch("labbrief.llm.chat") as general):
+            push.auto_daily(self.day)
+            push.auto_daily(self.day)
+            model.assert_called_once()
+            general.assert_not_called()
+        prompt, content = model.call_args.args
+        for text in ("Si/4H-SiC", "GPUMD", "TCAD"):
+            self.assertIn(text, prompt)
+        for text in (KEY, "Public Author", "Private", "Hidden", "PRIVATE_TERM", "Test Letters", "10.1234"):
+            self.assertNotIn(text, prompt + content)
+        payload = json.loads(content)
+        self.assertEqual(len(payload), 5)
+        self.assertTrue(all(set(p) == {"title", "abstract"} for p in payload.values()))
+        self.assertFalse(payload["3"]["abstract"])
+        self.conn.request.assert_called_once()
+        body = self.form()[1]
+        self.assertEqual(body.count("界面热导测试"), 5)
+        for label in ("摘要译文", "主要研究", "创新点", "参考价值"):
+            self.assertEqual(body.count(label), 4)
+        self.assertIn("仅题录", body)
+
+    @patch("mobile_push._preferences", return_value=(KEY, True, "deepseek"))
+    def test_desktop_keeps_a_reading_copy_after_delivery_and_read(self, prefs):
+        first, second = self.issue(2)
+        with s.db() as c:
+            original = c.execute("SELECT entries FROM editions").fetchone()[0]
+            self.assertTrue(push.desktop_edition(c, 1, self.day, "daily")["guidePending"])
+        def review(papers, **kwargs):
+            with s.db() as c:
+                self.assertTrue(push.desktop_edition(c, 1, self.day, "daily")["guidePending"])
+                with self.assertRaises(ValueError):
+                    push.translate_edition(self.day)
+            return {"papers": {p["id"]: {"heading": "界面热导", "abstract_zh": "测量热导。"} for p in papers}}
+        with patch.object(push.mobile_review, "review", side_effect=review) as model:
+            push.auto_daily(self.day)
+            s.init()
+            with s.db() as c:
+                self.assertIsNone(c.execute("SELECT cache FROM mobile_outbox").fetchone()[0])
+                self.assertEqual(c.execute("SELECT entries FROM editions").fetchone()[0], original)
+                s.mark_reading(c, 1, first, "read")
+                s.mark_reading(c, 1, second, "dismiss")
+                issue = push.desktop_edition(c, 1, self.day, "daily")
+                self.assertFalse(issue["guidePending"] or issue["canTranslate"])
+                self.assertEqual(issue["entries"][0]["guide"]["heading"], "界面热导")
+                self.assertNotIn("guide", issue["entries"][1])
+                self.assertNotIn("guide", editions.read(c, 1, self.day, "daily")["entries"][0])
+            push.translate_edition(self.day)
+            model.assert_called_once()
+        self.conn.request.assert_called_once()
+
+    @patch("mobile_push._preferences", return_value=(KEY, True, "deepseek"))
+    def test_desktop_fills_only_missing_abstracts_and_mobile_reuses_notes(self, prefs):
+        first, second, third = self.issue(3)
+        def review(papers, **kwargs):
+            return {"papers": {p["id"]: {"heading": "热导测量", **(
+                {"abstract_zh": "热导测量。"} if p["abstract"] and p["id"] != second else {}
+            )} for p in papers}}
+        with patch.object(push.mobile_review, "review", side_effect=review) as model:
+            push.translate_edition(self.day)
+            self.assertEqual(len(model.call_args.args[0]), 3)
+            self.https.assert_not_called()
+        with patch.object(push.mobile_review, "review", return_value={
+            "papers": {second: {"heading": "热导测量", "abstract_zh": "补充摘要。"}}
+        }) as model:
+            push.translate_edition(self.day)
+            self.assertEqual([p["id"] for p in model.call_args.args[0]], [second])
+            push.translate_edition(self.day)
+            self.https.assert_not_called()
+            push.auto_daily(self.day)
+            model.assert_called_once()
+            self.assertIn("补充摘要", self.form()[1])
+            with s.db() as c:
+                self.assertEqual(c.execute("SELECT count(*) FROM daily_guides").fetchone()[0], 3)
+                c.execute("UPDATE evidence SET payload=json_set(payload,'$.excerpt','New abstract') WHERE doc=?", (first,))
+                rows = push.desktop_edition(c, 1, self.day, "daily")["entries"]
+                self.assertNotIn("guide", rows[0])
+                self.assertEqual(rows[1]["guide"]["abstract_zh"], "补充摘要。")
+                self.assertEqual(rows[2]["guide"], {"heading": "热导测量", "original": ""})
+
+    @patch("mobile_push._preferences", return_value=("", False, "links"))
+    def test_desktop_rechecks_eligibility_and_recovers_from_failure(self, prefs):
+        first, second, third = self.issue(3)
+        with s.db() as c:
+            s.mark_reading(c, 1, first, "read")
+        def changed(papers, **kwargs):
+            self.assertEqual([p["id"] for p in papers], [second, third])
+            with s.db() as c:
+                s.mark_reading(c, 1, second, "dismiss")
+            return {"papers": {p["id"]: {"heading": "测量热导"} for p in papers}}
+        with patch.object(push.mobile_review, "review", return_value={}):
+            with self.assertRaisesRegex(ValueError, "未取得"):
+                push.translate_edition(self.day)
+        with patch.object(push.mobile_review, "review", side_effect=changed):
+            push.translate_edition(self.day)
+        with s.db() as c:
+            self.assertEqual([r[0] for r in c.execute("SELECT doc FROM daily_guides")], [third])
+            self.assertFalse(push.desktop_edition(c, 1, self.day, "daily")["guidePending"])
+            for table in ("mobile_outbox", "mobile_push_history"):
+                self.assertIsNone(c.execute(f"SELECT 1 FROM {table}").fetchone())
+        self.https.assert_not_called()
+
+    @patch("mobile_push._preferences", return_value=(KEY, True, "deepseek"))
+    def test_unavailable_account_falls_back_to_local_digest(self, prefs):
+        self.issue()
+        with (patch("labbrief.notifications.mobile_review._deepseek", side_effect=OSError("private error")) as model,
+              patch("labbrief.llm.chat") as general):
+            push.push_today()
+            model.assert_called_once()
+            general.assert_not_called()
+        body = self.form()[1]
+        self.assertIn("本地导读", body)
+        self.assertIn("摘要节选", body)
+        self.assertNotIn("private error", body)
+        self.assertEqual(body.count("https://doi.org/"), 5)
+
+    def test_harness_uses_stdin_and_an_isolated_environment(self):
+        from labbrief.notifications import mobile_review
+        with (patch.dict(os.environ, TEST_TOKEN=KEY, NODE_OPTIONS="unsafe"),
+              patch("shutil.which", return_value="node.exe"), patch("subprocess.run") as run):
+            run.return_value.stdout = "{}"
+            self.assertEqual(mobile_review._deepseek("编辑", "摘要"), "{}")
+        args, kwargs = run.call_args
+        self.assertNotIn("摘要", str(args))
+        self.assertEqual(json.loads(kwargs["input"]), {"system": "编辑", "content": "摘要"})
+        self.assertNotIn("TEST_TOKEN", kwargs["env"])
+        self.assertNotIn("NODE_OPTIONS", kwargs["env"])
+        self.assertEqual(kwargs["timeout"], 120)
 
     @patch("mobile_push._preferences", return_value=(KEY, True, "review"))
     def test_model_failure_falls_back_without_retrying_or_disclosing_errors(self, prefs):
@@ -237,7 +591,8 @@ class MobilePushTests(unittest.IsolatedAsyncioTestCase):
         with patch.dict(sys.modules, {"win32crypt": None}), self.assertRaises(ValueError):
             push.configure(KEY, True)
         saved = push.configure(KEY, True)
-        self.assertEqual(saved, {"configured": True, "enabled": True, "last": None, "format": "links"})
+        self.assertEqual(saved, {"configured": True, "enabled": True, "last": None, "format": "links",
+                                 "wechatPosts": False, "wechatSubscriptions": False})
         path = config_storage.user_path("mobile_push", 1)
         self.assertEqual(list(path.parent.iterdir()), [path])
         self.assertNotIn(KEY.encode(), path.read_bytes())
@@ -327,9 +682,215 @@ class MobilePushTests(unittest.IsolatedAsyncioTestCase):
         self.conn.request.assert_called_once()
 
     @patch("mobile_push._preferences", return_value=(KEY, True, "links"))
+    def test_reconnect_before_daily_post_keeps_one_claim_and_one_request(self, prefs):
+        self.issue(1)
+        first, second = MagicMock(), MagicMock()
+        first.connect.side_effect = socket.gaierror(KEY)
+        second.connect.side_effect = TimeoutError(KEY)
+        self.https.side_effect = [first, second, self.conn]
+        with patch("mobile_push.sleep") as wait:
+            push.auto_daily(self.day)
+            push.auto_daily(self.day)
+        self.assertEqual(wait.call_args_list, [call(2), call(8)])
+        self.assertEqual(self.https.call_count, 3)
+        for failed in (first, second):
+            failed.request.assert_not_called()
+            failed.close.assert_called_once()
+        self.conn.connect.assert_called_once()
+        self.conn.request.assert_called_once()
+        self.assertIn(self.day, self.form()[0])
+        with s.db() as c:
+            claims = c.execute("SELECT date, daily, state FROM mobile_push_history").fetchall()
+        self.assertEqual([tuple(row) for row in claims], [(self.day, 1, "accepted")])
+
+    @patch("mobile_push._preferences", return_value=(KEY, True, "links"))
+    def test_connect_exhaustion_without_post_allows_retry_but_test_never_resends_daily(self, prefs):
+        self.issue(1)
+        self.conn.connect.side_effect = ConnectionResetError(KEY)
+        with patch("mobile_push.sleep") as wait:
+            push.auto_daily(self.day)
+        self.assertEqual(wait.call_count, 2)
+        self.assertEqual(self.conn.connect.call_count, 3)
+        self.conn.request.assert_not_called()
+        last = push.public_config()["last"]
+        self.assertEqual(last["state"], "pending")
+        self.assertIn("未发出", last["message"])
+        self.assertNotIn(KEY, str(last))
+        self.conn.connect.side_effect = None
+        self.assertEqual(push.test()["last"]["state"], "accepted")
+        push.auto_daily(self.day)
+        self.conn.request.assert_called_once()
+        self.assertIn("推送测试", self.form()[0])
+        push.push_today()
+        with self.assertRaisesRegex(ValueError, "已经尝试"):
+            push.push_today()
+        self.assertEqual(self.conn.request.call_count, 2)
+
+    @patch("mobile_push._preferences", return_value=(KEY, True, "deepseek"))
+    def test_deferred_retry_reuses_translation_after_restart(self, prefs):
+        self.issue(1)
+        self.conn.connect.side_effect = [OSError(), OSError(), OSError(), None]
+        reply = s.pack(dict(papers={"1": dict(heading="界面热导", abstract_zh="进行了测量，300 K 下提高 12%。")}))
+        with patch("mobile_push.sleep"), patch.object(push.mobile_review, "_deepseek", return_value=reply) as model:
+            push.auto_daily(self.day)
+            s.init()
+            s.now.return_value = self.at + dt.timedelta(minutes=14)
+            delivery.catch_up()
+            self.conn.request.assert_not_called()
+            s.now.return_value = self.at + dt.timedelta(minutes=15)
+            delivery.catch_up()
+            delivery.catch_up()
+            model.assert_called_once()
+            self.conn.request.assert_called_once()
+        self.assertIn("界面热导", self.form()[1])
+        with s.db() as c:
+            self.assertIsNone(c.execute("SELECT cache FROM mobile_outbox").fetchone()[0])
+        self.assertNotIn(KEY.encode(), s.DB.read_bytes())
+
+    @patch("mobile_push._preferences", return_value=(KEY, True, "deepseek"))
+    async def test_interrupted_review_recovers_on_restart_without_rebilling(self, prefs):
+        with s.db() as c:
+            s.put(c, PAPER, 0, "npj")
+        with patch.object(push.mobile_review, "review", side_effect=RuntimeError("interrupted")) as model:
+            await delivery.tick(self.at, AsyncMock())
+            self.conn.request.assert_not_called()
+            s.init()
+            delivery.catch_up(self.at + dt.timedelta(minutes=3))
+            model.assert_called_once()
+        self.conn.request.assert_called_once()
+        self.assertIn(PAPER["title"], self.form()[1])
+
+    @patch("mobile_push._preferences", return_value=(KEY, True, "deepseek"))
+    def test_recheck_during_reconnect_preserves_other_translations(self, prefs):
+        ids = self.issue(2)
+        def dismiss(_):
+            with s.db() as c:
+                s.mark_reading(c, 1, ids[0], "dismiss")
+        self.conn.connect.side_effect = [TimeoutError(), None]
+        notes = {doc: {"heading": f"译题{doc}"} for doc in ids}
+        with patch("mobile_push.sleep", side_effect=dismiss), patch.object(
+            push.mobile_review, "review", return_value={"papers": notes}
+        ):
+            push.push_today()
+        self.assertNotIn("news1", self.form()[1])
+        self.assertNotIn(notes[ids[0]]["heading"], self.form()[1])
+        self.assertIn(notes[ids[1]]["heading"], self.form()[1])
+        self.conn.request.assert_called_once()
+
+    @patch("mobile_push._preferences", return_value=(KEY, True, "deepseek"))
+    def test_recheck_during_model_preserves_unaffected_notes(self, prefs):
+        ids = self.issue(2)
+        def review(*args, **kwargs):
+            with s.db() as c:
+                s.mark_reading(c, 1, ids[0], "dismiss")
+            return {"papers": {ids[0]: {"heading": "已排除"}, ids[1]: {"heading": "界面热导"}}}
+        with patch.object(push.mobile_review, "review", side_effect=review):
+            push.push_today()
+        self.assertNotIn("已排除", self.form()[1])
+        self.assertIn("界面热导", self.form()[1])
+
+    @patch("mobile_push._preferences", return_value=(KEY, True, "links"))
+    def test_retry_slots_are_bounded_and_never_cross_a_day(self, prefs):
+        self.issue(1)
+        self.conn.connect.side_effect = ConnectionResetError()
+        with patch("mobile_push.sleep"):
+            for minute, expected in ((0, 3), (10, 3), (15, 6), (30, 9), (60, 12), (90, 12), (1440, 12)):
+                s.now.return_value = self.at + dt.timedelta(minutes=minute)
+                push.resume_pending(s.now())
+                self.assertEqual(self.conn.connect.call_count, expected)
+        self.conn.request.assert_not_called()
+
+    @patch("mobile_push._preferences", return_value=(KEY, True, "links"))
+    def test_cancelled_daily_or_excluded_papers_cannot_revive_on_restart(self, prefs):
+        doc, = self.issue(1)
+        with s.db() as c:
+            s.mark_reading(c, 1, doc, "dismiss")
+        push.resume_pending(self.at)
+        with s.db() as c:
+            s.mark_reading(c, 1, doc, "restore")
+        push.resume_pending(self.at)
+        self.https.assert_not_called()
+        self.assertNotIn("正在准备", push.public_config()["dailyStatus"]["message"])
+
+    @patch("mobile_push._preferences", return_value=(KEY, True, "links"))
+    def test_paused_paper_topic_prevents_submission_on_reconnect(self, prefs):
+        self.issue(1)
+        def disable():
+            with s.db() as c:
+                rules = s.rules(c, 1)
+                rules["topics"]["paper"]["enabled"] = False
+                s.save_rules(c, 1, rules)
+        self.conn.connect.side_effect = disable
+        push.auto_daily(self.day)
+        self.conn.request.assert_not_called()
+
+    @patch("mobile_push._preferences", return_value=(KEY, True, "links"))
+    def test_failed_config_update_preserves_authorized_queue(self, prefs):
+        self.issue(1)
+        with patch.object(push, "_path", return_value=s.DATA / "fake"), patch.object(
+                config_storage, "write", side_effect=ValueError("fail")):
+            with self.assertRaisesRegex(ValueError, "fail"):
+                push.configure("", False, "digest")
+        push.resume_pending(self.at)
+        self.conn.request.assert_called_once()
+
+    def test_metadata_only_refresh_preserves_verified_abstract_for_identical_public_source(self):
+        with s.db() as c:
+            doc = s.put(c, dict(PAPER, excerpt="Public abstract", evidence="论文摘要",
+                                abstract_source="OpenAlex"), 0, "npj")
+            s.put(c, dict(PAPER, excerpt="Description", evidence="订阅描述"), 0, "npj")
+            paper = s.visible(c, 1)[doc]
+            self.assertEqual((paper["excerpt"], paper["abstract_source"]), ("Public abstract", "OpenAlex"))
+            s.put(c, dict(PAPER, title="Corrected title"), 0, "npj")
+            self.assertNotEqual(s.visible(c, 1)[doc]["excerpt"], "Public abstract")
+
+    @patch("mobile_push._preferences", return_value=(KEY, True, "links"))
+    def test_disabling_during_connection_recovery_prevents_post(self, prefs):
+        self.issue(1)
+        self.conn.connect.side_effect = [TimeoutError(KEY), None]
+
+        def disable(delay):
+            prefs.return_value = (KEY, False, "links")
+
+        with patch("mobile_push.sleep", side_effect=disable):
+            push.auto_daily(self.day)
+        self.conn.request.assert_not_called()
+        self.assertEqual(push.public_config()["last"]["state"], "rejected")
+
+    @patch("mobile_push._preferences", return_value=(KEY, True, "links"))
+    def test_waking_next_day_does_not_post_yesterdays_issue(self, prefs):
+        self.issue(1)
+
+        def wake():
+            s.now.return_value = self.at + dt.timedelta(days=1)
+
+        self.conn.connect.side_effect = wake
+        push.auto_daily(self.day)
+        self.conn.connect.assert_called_once()
+        self.conn.request.assert_not_called()
+        last = push.public_config()["last"]
+        self.assertEqual((last["date"], last["state"]), (self.day, "rejected"))
+
+    def test_direct_post_does_not_retry_tls_or_response_failures(self):
+        for phase, error, state in (
+            (self.conn.connect, ssl.SSLCertVerificationError(KEY), "rejected"),
+            (self.conn.getresponse, ConnectionResetError(KEY), "uncertain"),
+            (self.response.read, TimeoutError(KEY), "uncertain"),
+        ):
+            with self.subTest(error=type(error).__name__), patch("mobile_push.sleep") as wait:
+                self.https.reset_mock()
+                phase.side_effect = error
+                self.assertEqual(push._post(KEY, "title", "body"), state)
+                self.https.assert_called_once()
+                self.assertEqual(self.conn.request.call_count, 0 if phase is self.conn.connect else 1)
+                wait.assert_not_called()
+                phase.side_effect = None
+
+    @patch("mobile_push._preferences", return_value=(KEY, True, "links"))
     def test_rejection_redirect_malformed_response_and_timeout_hide_key(self, _settings):
         for status, reply, state in (
             (302, b"", "rejected"),
+            (503, b"", "uncertain"),
             (200, s.pack(dict(code=40001, message=KEY)).encode(), "rejected"),
             (200, b'{"code":false}', "uncertain"),
             (200, b"invalid", "uncertain"),
@@ -343,8 +904,37 @@ class MobilePushTests(unittest.IsolatedAsyncioTestCase):
         result = push.test()
         self.assertEqual(result["last"]["state"], "uncertain")
         self.assertNotIn(KEY, str(result))
-        self.assertEqual(self.conn.request.call_count, 5)
-        self.assertEqual(self.https.call_count, 5)
+        self.assertEqual(self.conn.request.call_count, 6)
+        self.assertEqual(self.https.call_count, 6)
+
+    @patch("mobile_push._preferences", return_value=(KEY, True, "digest"))
+    async def test_late_refresh_keeps_local_digest_when_enrichment_fails(self, _settings):
+        with s.db() as c:
+            s.put(c, PAPER, 0, "npj")
+        late = self.at + dt.timedelta(minutes=4)
+        with (patch("labbrief.store.now", return_value=late),
+              patch.object(delivery.editor, "refresh", return_value=True),
+              patch.object(delivery.editor, "enrich", side_effect=TimeoutError)):
+            await delivery.refresh()
+            self.conn.request.assert_called_once()
+            delivery.catch_up(late)
+        self.conn.request.assert_called_once()
+        self.assertIn("仅题录", self.form()[1])
+
+    async def test_wakeup_retries_only_failed_active_paper_sources_once(self):
+        stamp = self.day + "T07:32:00+08:00"
+        with s.db() as c:
+            for code in s.SOURCES:
+                error = "HTTP 503" if code in ("npj", "prl") else None
+                c.execute("INSERT INTO health VALUES(?,?,?,?,?)", (code, stamp, None, 0, error))
+            c.execute("UPDATE switches SET enabled=0 WHERE code='prl'")
+        at = self.at - dt.timedelta(minutes=6)
+        with (patch("labbrief.store.now", return_value=at),
+              patch.object(delivery.editor, "read_source", side_effect=TimeoutError) as fetch):
+            await delivery.resume_demo(at)
+            await delivery.resume_demo(at + dt.timedelta(minutes=1))
+        fetch.assert_called_once_with("npj")
+        self.https.assert_not_called()
 
     @patch("mobile_push._preferences", return_value=(KEY, True, "links"))
     async def test_scheduled_daily_claim_commits_before_network_and_survives_restart(self, _settings):

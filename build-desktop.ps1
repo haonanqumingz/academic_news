@@ -8,7 +8,9 @@ try {
     if ($LASTEXITCODE) { throw 'Use Windows and an x64 Python interpreter.' }
     & $Python -m PyInstaller --noconfirm packaging\windows\LabBrief.spec
     if ($LASTEXITCODE) { throw 'PyInstaller failed.' }
-    $zip = Join-Path $PSScriptRoot 'dist\LabBrief-0.11.0-windows-x64.zip'
+    $version = (Get-Item -LiteralPath 'dist\LabBrief.exe').VersionInfo.ProductVersion
+    if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Missing or invalid LabBrief version.' }
+    $zip = Join-Path $PSScriptRoot "dist\LabBrief-$version-windows-x64.zip"
     Compress-Archive -LiteralPath @('dist\LabBrief.exe', 'docs\Windows-Readme.txt') -DestinationPath $zip -Force
     Get-Item -LiteralPath $zip
 }

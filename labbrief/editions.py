@@ -25,6 +25,8 @@ FIELDS = (
     "summary",
     "private",
     "generated",
+    "wx",
+    "wxFeed",
 )
 
 
@@ -74,7 +76,7 @@ def record(c, uid, kind, at, items, mode, dedupe_note="", rejected_notes=None, r
     rows = []
     for item in items:
         entry = {key: item[key] for key in FIELDS if key in item}
-        if not item.get("summary"):
+        if not item.get("summary") or item.get("wx"):
             entry["excerpt"] = item["excerpt"][:260]
         rows.append(entry)
     problems = source_problems(c, uid) if kind == "daily" else []
