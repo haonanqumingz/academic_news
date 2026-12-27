@@ -19,7 +19,7 @@ import win32event
 import winerror
 
 TITLE = "研讯 · Lab Brief"
-ICON = Path(__file__).with_name("LabBrief.ico")
+ICON = Path(__file__).parent / "packaging" / "windows" / "LabBrief.ico"
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 RUN_NAME = "LabBriefPersonal"
 

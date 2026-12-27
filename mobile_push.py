@@ -8,12 +8,9 @@ from http.client import HTTPSConnection
 from threading import Lock
 from urllib.parse import quote, urlencode
 
-import config_storage
 import labris
-import mobile_digest
-import mobile_evidence
-import mobile_review
-import store as s
+from labbrief import config_storage, store as s
+from labbrief.notifications import mobile_digest, mobile_evidence, mobile_review
 
 _SENDKEY = re.compile(r"SCT[A-Za-z0-9_-]{1,253}")
 _PUBLIC_URL = re.compile(

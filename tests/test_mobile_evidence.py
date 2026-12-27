@@ -4,9 +4,9 @@ import sqlite3
 import unittest
 from unittest.mock import patch
 
-import mobile_evidence
 import mobile_push
-import store as s
+from labbrief import store as s
+from labbrief.notifications import mobile_evidence
 
 
 KEY = "SCTOfflineOnly"

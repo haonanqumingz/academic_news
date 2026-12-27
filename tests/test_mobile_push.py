@@ -9,12 +9,9 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 from urllib.parse import parse_qs
 
-import config_storage
-import delivery
-import editions
-import mobile_digest
 import mobile_push as push
-import store as s
+from labbrief import config_storage, editions, store as s
+from labbrief.notifications import delivery, mobile_digest
 
 KEY = "SCT123OfflineTestOnly"
 EMPTY = {"configured": False, "enabled": False, "last": None}
@@ -31,7 +28,7 @@ class MobilePushTests(unittest.IsolatedAsyncioTestCase):
         for ctx in (
             patch.multiple(s, DATA=home, DB=home / "personal.sqlite3", DEMO=False, PERSONAL=True),
             patch.dict(os.environ, LAB_SEND="0", LAB_BOT="0", LAB_WEB_CATCHUP="1", LAB_MODEL=""),
-            patch("store.now", return_value=self.at),
+            patch("labbrief.store.now", return_value=self.at),
             patch("socket.getaddrinfo", side_effect=AssertionError("offline")),
             patch("socket.socket.connect", side_effect=AssertionError("offline")),
         ):
@@ -80,7 +77,7 @@ class MobilePushTests(unittest.IsolatedAsyncioTestCase):
         path = config_storage.user_path("mobile_push", 1)
         config_storage.write(path, {"enabled": True, "sendkey": KEY})
         self.assertEqual(push.public_config()["format"], "links")
-        with patch("mobile_review.review") as review:
+        with patch("labbrief.notifications.mobile_review.review") as review:
             self.issue()
             push.push_today()
             self.assertNotIn("Public Author", self.form()[1])
@@ -98,7 +95,7 @@ class MobilePushTests(unittest.IsolatedAsyncioTestCase):
     @patch("mobile_push._preferences", return_value=(KEY, True, "digest"))
     def test_digest_shows_original_evidence_and_no_private_overlay(self, prefs):
         self.issue()
-        with patch("mobile_review.review") as review:
+        with patch("labbrief.notifications.mobile_review.review") as review:
             push.push_today()
             review.assert_not_called()
         title, body = self.form()
@@ -123,8 +120,8 @@ class MobilePushTests(unittest.IsolatedAsyncioTestCase):
                     "2": dict(heading="第二篇热导测试", result="提高 95%。",
                               evidence="We found an increase of 12% at 300 K.")},
         ))
-        with (patch("llm.load_config", return_value={"model": "mock"}), patch("llm.configured", return_value=True),
-              patch("llm.chat", return_value=reply) as chat):
+        with (patch("labbrief.llm.load_config", return_value={"model": "mock"}), patch("labbrief.llm.configured", return_value=True),
+              patch("labbrief.llm.chat", return_value=reply) as chat):
             push.auto_daily(self.day)
             with self.assertRaisesRegex(ValueError, "已经尝试"):
                 push.push_today()
@@ -144,8 +141,8 @@ class MobilePushTests(unittest.IsolatedAsyncioTestCase):
     @patch("mobile_push._preferences", return_value=(KEY, True, "review"))
     def test_model_failure_falls_back_without_retrying_or_disclosing_errors(self, prefs):
         self.issue()
-        with (patch("llm.load_config", return_value={"model": "mock"}), patch("llm.configured", return_value=True),
-              patch("llm.chat", side_effect=TimeoutError("private error")) as chat):
+        with (patch("labbrief.llm.load_config", return_value={"model": "mock"}), patch("labbrief.llm.configured", return_value=True),
+              patch("labbrief.llm.chat", side_effect=TimeoutError("private error")) as chat):
             push.push_today()
             chat.assert_called_once()
         body = self.form()[1]
@@ -173,7 +170,7 @@ class MobilePushTests(unittest.IsolatedAsyncioTestCase):
                 s.mark_reading(c, 1, ids[0], "dismiss")
             return {"overview": "不应推送的解读", "papers": {ids[0]: {"heading": "旧标题"}}}
 
-        with patch("mobile_review.review", side_effect=review):
+        with patch("labbrief.notifications.mobile_review.review", side_effect=review):
             push.push_today()
         body = self.form()[1]
         self.assertNotIn("news1", body)
@@ -188,7 +185,7 @@ class MobilePushTests(unittest.IsolatedAsyncioTestCase):
             prefs.return_value = (KEY, True, "links")
             return {}
 
-        with patch("mobile_review.review", side_effect=change_mode):
+        with patch("labbrief.notifications.mobile_review.review", side_effect=change_mode):
             with self.assertRaisesRegex(ValueError, "配置已改变"):
                 push.push_today()
         self.conn.request.assert_not_called()
@@ -218,7 +215,7 @@ class MobilePushTests(unittest.IsolatedAsyncioTestCase):
         for personal in (False, True):
             with (
                 patch.object(s, "PERSONAL", personal),
-                patch("config_storage._protected", return_value=False),
+                patch("labbrief.config_storage._protected", return_value=False),
             ):
                 with self.assertRaises(ValueError):
                     push.configure(KEY, True)
@@ -390,7 +387,7 @@ class MobilePushTests(unittest.IsolatedAsyncioTestCase):
         delivery.catch_up(late)
         self.conn.request.assert_called_once()
         self.assertIn(self.day, self.form()[0])
-        with patch("store.now", return_value=late + dt.timedelta(days=1)):
+        with patch("labbrief.store.now", return_value=late + dt.timedelta(days=1)):
             push.auto_daily(self.day)
             with self.assertRaisesRegex(ValueError, "还没有生成"):
                 push.push_today()

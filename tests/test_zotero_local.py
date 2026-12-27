@@ -11,10 +11,9 @@ from unittest.mock import patch
 import httpx
 import requests
 
-import config_storage
 import server
-import store as s
-import zotero_local as z
+from labbrief import config_storage, store as s
+from labbrief.zotero import zotero_local as z
 
 
 def record(key, **data):

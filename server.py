@@ -20,26 +20,21 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator
 
-import adaptive_weights
-import editions
-import editor
-import interaction
 import labris
-import llm
 import mobile_push
-import paper_actions
-import reading_feedback
-import reading_insights
-import reading_notes
-import research_projects
-import store as s
-import websearch
-import wechrss
-import wecom
-import wxfeeds
-import zotero_learning
-import zotero_local
-from sources import SOURCES, resolve
+from labbrief import editions, llm, store as s
+from labbrief.feeds import websearch, wechrss, wxfeeds
+from labbrief.feeds.sources import SOURCES, resolve
+from labbrief.notifications import interaction, wecom
+from labbrief.papers import paper_actions, reading_notes
+from labbrief.recommendations import (
+    adaptive_weights,
+    editor,
+    reading_feedback,
+    reading_insights,
+    research_projects,
+)
+from labbrief.zotero import zotero_learning, zotero_local
 
 COOKIE = "lab_" + s.mode()
 
@@ -53,11 +48,11 @@ async def lifespan(app):
             c.execute("DELETE FROM tokens WHERE purpose='session'")
     tasks = []
     if os.getenv("LAB_JOBS") == "1":
-        from delivery import worker
+        from labbrief.notifications.delivery import worker
 
         tasks.append(asyncio.create_task(worker()))
     if s.mode() == "team" and os.getenv("LAB_BOT") == "1":
-        from wecom import listen
+        from labbrief.notifications.wecom import listen
 
         tasks.append(asyncio.create_task(listen()))
     yield
@@ -714,7 +709,7 @@ def summarize_doc(doc: int, u=Depends(user)):
 
 @app.get("/api/poster/daily")
 def daily_poster(scope: str = "mine", u=Depends(user)):
-    import poster
+    from labbrief import poster
 
     uid = audience(u, scope == "group")
     today = s.now().date().isoformat()
@@ -1349,7 +1344,7 @@ def detach_group(u=Depends(admin)):
 
 @collaboration.post("/api/admin/wecom/test-group-brief")
 async def test_group_brief(u=Depends(admin)):
-    import delivery
+    from labbrief.notifications import delivery
 
     if s.DEMO:
         raise ValueError("演示版不能向企微群发送消息")
@@ -1467,7 +1462,7 @@ def sync(tasks: BackgroundTasks, code: str = "", u=Depends(admin)):
         raise ValueError("正在同步，请稍候")
     tasks.add_task(editor.refresh, [code] if code else None)
     if s.PERSONAL:
-        from delivery import catch_up
+        from labbrief.notifications.delivery import catch_up
 
         tasks.add_task(catch_up)
     return {"ok": True}

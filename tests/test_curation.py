@@ -6,10 +6,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import editions
-import editor
-import sources
-import store as s
+from labbrief import editions, store as s
+from labbrief.feeds import sources
+from labbrief.recommendations import editor
 
 ARXIV_XML = b"""<?xml version="1.0" encoding="UTF-8"?>
 <feed xmlns="http://www.w3.org/2005/Atom">
@@ -95,9 +94,9 @@ class CurationTest(unittest.TestCase):
         )
         fake_cfg = {"provider": "custom", "baseUrl": "https://example.com/v1", "model": "test-m", "apiKey": "k"}
         with (
-            patch("llm.load_config", return_value=fake_cfg),
-            patch("llm.configured", return_value=True),
-            patch("editor.model", return_value=fake_reply),
+            patch("labbrief.llm.load_config", return_value=fake_cfg),
+            patch("labbrief.llm.configured", return_value=True),
+            patch("labbrief.recommendations.editor.model", return_value=fake_reply),
         ):
             cur = editor.curate_user(1, force=True)
             self.assertIsNotNone(cur)
@@ -123,8 +122,8 @@ class CurationTest(unittest.TestCase):
             self.assertEqual(len(ed["rejectedNotes"]), 1)
 
     def test_websearch_and_hunyuan_preset(self):
-        import llm
-        import websearch
+        from labbrief import llm
+        from labbrief.feeds import websearch
 
         self.assertIn("hunyuan", llm.PROVIDERS)
         self.assertEqual(llm.PROVIDERS["hunyuan"]["protocol"], "openai")
@@ -162,8 +161,8 @@ class CurationTest(unittest.TestCase):
             }
         ]
         with (
-            patch("websearch._query_tavily", return_value=fake_en) as m_tav,
-            patch("websearch._query_bocha", return_value=fake_zh) as m_boc,
+            patch("labbrief.feeds.websearch._query_tavily", return_value=fake_en) as m_tav,
+            patch("labbrief.feeds.websearch._query_bocha", return_value=fake_zh) as m_boc,
         ):
             n = websearch.search_for_user(1, force=True)
             self.assertEqual(n, 2)

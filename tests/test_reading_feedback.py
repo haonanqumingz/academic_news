@@ -4,7 +4,7 @@ import datetime as dt
 import unittest
 from copy import deepcopy
 
-import reading_feedback as feedback
+from labbrief.recommendations import reading_feedback as feedback
 
 STAMP = "2026-09-05T08:00:00+08:00"
 

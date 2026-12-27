@@ -11,11 +11,10 @@ from unittest.mock import patch
 import httpx
 import requests
 
-import open_access
-import paper_actions
 import server
-import sources
-import store as s
+from labbrief import store as s
+from labbrief.feeds import sources
+from labbrief.papers import open_access, paper_actions
 
 
 class CoverRedirect(unittest.TestCase):
@@ -50,10 +49,10 @@ class PaperActions(unittest.IsolatedAsyncioTestCase):
         self.response._content_consumed = True
         self.response._content = b"%PDF-1.4\nsynthetic sample\n%%EOF"
         self.fetch = enter(patch.object(requests.Session, "send", autospec=True, return_value=self.response))
-        self.zotero = enter(patch("zotero_local.status_many", return_value={
+        self.zotero = enter(patch("labbrief.zotero.zotero_local.status_many", return_value={
             "1": {"state": "existing", "key": "LOCAL001", "pdf": False}}))
-        self.attach = enter(patch("zotero_local.attach_pdf"))
-        enter(patch("editor.trigger_enrich_user"))
+        self.attach = enter(patch("labbrief.zotero.zotero_local.attach_pdf"))
+        enter(patch("labbrief.recommendations.editor.trigger_enrich_user"))
         s.init()
         with s.db() as c:
             for i, doi in enumerate(("10.48550/arXiv.2203.03824", "10.1234/test"), 1):
@@ -75,7 +74,7 @@ class PaperActions(unittest.IsolatedAsyncioTestCase):
         return {"ticket": response.json()["links"][0]["ticket"]}
 
     async def test_only_wanted_papers_allow_full_text_actions(self):
-        with patch("open_access.lookup", return_value={"state": "missing"}) as lookup:
+        with patch("labbrief.papers.open_access.lookup", return_value={"state": "missing"}) as lookup:
             for actions in ((), ("save",), ("want", "read"), ("want", "unmark"), ("want", "dismiss")):
                 with self.subTest(actions=actions):
                     for action in actions:
@@ -90,7 +89,7 @@ class PaperActions(unittest.IsolatedAsyncioTestCase):
         self.attach.assert_not_called()
 
     async def test_marking_wanted_does_not_request_full_text(self):
-        with patch("open_access.lookup") as lookup:
+        with patch("labbrief.papers.open_access.lookup") as lookup:
             await self.mark("want")
             await self.api.get(self.api.base_url.join("/api/dashboard"))
             lookup.assert_not_called()
@@ -154,7 +153,7 @@ class PaperActions(unittest.IsolatedAsyncioTestCase):
             with s.db() as c:
                 s.mark_reading(c, 1, 1, "read")
 
-        with patch("paper_pdf._fetch", side_effect=fetch) as transfer:
+        with patch("labbrief.papers.paper_pdf._fetch", side_effect=fetch) as transfer:
             response = await self.api.post("download/1", json=offer)
             transfer.assert_called_once()
         self.assertEqual(response.status_code, 403, response.text)
@@ -190,9 +189,9 @@ class PaperActions(unittest.IsolatedAsyncioTestCase):
 
     async def test_failed_and_expired_choices_are_never_replayed(self):
         await self.mark("want")
-        with patch("paper_actions.monotonic", return_value=1):
+        with patch("labbrief.papers.paper_actions.monotonic", return_value=1):
             offer = await self.offer()
-        with patch("paper_actions.monotonic", return_value=902):
+        with patch("labbrief.papers.paper_actions.monotonic", return_value=902):
             self.assertEqual((await self.api.post("download/1", json=offer)).status_code, 400)
         self.folder.assert_not_called()
         offer = await self.offer()

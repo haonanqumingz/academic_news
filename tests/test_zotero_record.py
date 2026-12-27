@@ -7,10 +7,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 import labris
-import sources
-import store as s
-import websearch
-from zotero_record import make_item
+from labbrief import store as s
+from labbrief.feeds import sources, websearch
+from labbrief.zotero.zotero_record import make_item
 
 
 class ZoteroRecordTests(unittest.TestCase):

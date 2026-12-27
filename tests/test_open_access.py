@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 import requests
 
-import open_access as oa
+from labbrief.papers import open_access as oa
 
 DOI = "10.1234/test"
 PAPER = dict(type="paper", doi=DOI, title="private-title", excerpt="private-note",

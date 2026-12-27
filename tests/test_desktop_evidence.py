@@ -6,9 +6,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import editor
-import store as s
-import websearch
+from labbrief import store as s
+from labbrief.feeds import websearch
+from labbrief.recommendations import editor
 
 
 class DesktopEvidenceTests(unittest.TestCase):
@@ -20,9 +20,9 @@ class DesktopEvidenceTests(unittest.TestCase):
             patch.multiple(s, DATA=home, DB=home / "team.sqlite3", DEMO=False, PERSONAL=False),
             patch.dict(os.environ, LAB_MODEL="shared"),
             patch("requests.sessions.Session.request", side_effect=AssertionError("offline")),
-            patch("editor.curate_user", return_value=None),
-            patch("llm.load_config", side_effect=lambda uid: {"model": "personal"} if uid == 1 else None),
-            patch("llm.configured", side_effect=lambda uid: uid == 1),
+            patch("labbrief.recommendations.editor.curate_user", return_value=None),
+            patch("labbrief.llm.load_config", side_effect=lambda uid: {"model": "personal"} if uid == 1 else None),
+            patch("labbrief.llm.configured", side_effect=lambda uid: uid == 1),
         ):
             ctx.start()
             self.addCleanup(ctx.stop)
@@ -39,10 +39,10 @@ class DesktopEvidenceTests(unittest.TestCase):
             c.execute("UPDATE switches SET enabled=1 WHERE code='summary'")
             doc = s.put(c, self.paper, 2, "ris")
         with (
-            patch("editor.model_ready", return_value=True),
-            patch("editor.model", return_value="Private review"),
-            patch("editor.fetch_article_image", return_value="https://example.org/private-cover") as image,
-            patch("editor.fetch_openalex_abstract", return_value="Actual abstract") as fetch,
+            patch("labbrief.recommendations.editor.model_ready", return_value=True),
+            patch("labbrief.recommendations.editor.model", return_value="Private review"),
+            patch("labbrief.recommendations.editor.fetch_article_image", return_value="https://example.org/private-cover") as image,
+            patch("labbrief.recommendations.editor.fetch_openalex_abstract", return_value="Actual abstract") as fetch,
         ):
             editor.summarize_doc(2, doc)
         fetch.assert_called_once_with(self.paper["doi"])
@@ -71,7 +71,7 @@ class DesktopEvidenceTests(unittest.TestCase):
             doc = s.put(c, hit, 1, "websearch")
             pool, _ = editor.candidate_pool(c, 1)
             self.assertIn(doc, [item["id"] for item in pool])
-        with patch("editor.model") as model, patch("editor.fetch_openalex_abstract") as fetch:
+        with patch("labbrief.recommendations.editor.model") as model, patch("labbrief.recommendations.editor.fetch_openalex_abstract") as fetch:
             with self.assertRaises(ValueError):
                 editor.summarize(hit, uid=1)
             with self.assertRaises(ValueError):
@@ -85,9 +85,9 @@ class DesktopEvidenceTests(unittest.TestCase):
         with s.db() as c:
             doc = s.put(c, hit, 1, "websearch")
         with (
-            patch("editor.fetch_openalex_abstract", return_value="") as fetch,
-            patch("editor.model", return_value='{"headline":"Title","summary":"Review"}') as model,
-            patch("editor.fetch_article_image", return_value="https://example.org/private-cover") as image,
+            patch("labbrief.recommendations.editor.fetch_openalex_abstract", return_value="") as fetch,
+            patch("labbrief.recommendations.editor.model", return_value='{"headline":"Title","summary":"Review"}') as model,
+            patch("labbrief.recommendations.editor.fetch_article_image", return_value="https://example.org/private-cover") as image,
         ):
             self.assertEqual(editor.enrich_user(1), 0)
             model.assert_not_called()
@@ -105,9 +105,9 @@ class DesktopEvidenceTests(unittest.TestCase):
         with s.db() as c:
             doc = s.put(c, old, 1, "websearch")
         with (
-            patch("editor.fetch_article_image", return_value=""),
-            patch("editor.fetch_openalex_abstract", return_value="") as fetch,
-            patch("editor.model", return_value="Unverified") as model,
+            patch("labbrief.recommendations.editor.fetch_article_image", return_value=""),
+            patch("labbrief.recommendations.editor.fetch_openalex_abstract", return_value="") as fetch,
+            patch("labbrief.recommendations.editor.model", return_value="Unverified") as model,
         ):
             with self.assertRaises(ValueError):
                 editor.summarize_doc(1, doc)
@@ -118,9 +118,9 @@ class DesktopEvidenceTests(unittest.TestCase):
         with s.db() as c:
             doc = s.put(c, self.paper, 0, "journal")
         with (
-            patch("editor.fetch_openalex_abstract", return_value="Actual abstract"),
-            patch("editor.fetch_article_image", return_value=""),
-            patch("editor.model", return_value='{"headline":"Title","summary":"Review"}'),
+            patch("labbrief.recommendations.editor.fetch_openalex_abstract", return_value="Actual abstract"),
+            patch("labbrief.recommendations.editor.fetch_article_image", return_value=""),
+            patch("labbrief.recommendations.editor.model", return_value='{"headline":"Title","summary":"Review"}'),
         ):
             editor.summarize_doc(1, doc)
         with s.db() as c:

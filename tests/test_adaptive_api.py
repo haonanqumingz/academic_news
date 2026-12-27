@@ -10,10 +10,9 @@ from unittest.mock import patch
 
 import httpx
 
-import editions
-import editor
 import server
-import store as s
+from labbrief import editions, store as s
+from labbrief.recommendations import editor
 
 
 URL = "/api/reading/weights"
@@ -40,9 +39,9 @@ class AdaptiveAPI(unittest.IsolatedAsyncioTestCase):
         enter(patch.object(s, "now", return_value=NOW))
         enter(patch.object(editor, "now", return_value=NOW))
         enter(patch.object(server, "COOKIE", "lab_personal"))
-        enter(patch("editor.trigger_enrich_user"))
-        enter(patch("llm.load_config", return_value=None))
-        enter(patch("websearch.load_config", return_value=None))
+        enter(patch("labbrief.recommendations.editor.trigger_enrich_user"))
+        enter(patch("labbrief.llm.load_config", return_value=None))
+        enter(patch("labbrief.feeds.websearch.load_config", return_value=None))
         self.send = enter(patch("requests.sessions.Session.send", side_effect=AssertionError("offline")))
         self.api = httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app),
                                      base_url="http://127.0.0.1:18488", headers={"X-Lab": "1"})
@@ -182,9 +181,9 @@ class AdaptiveAPI(unittest.IsolatedAsyncioTestCase):
             prefs = s.rules(c, 1)
             prefs["smart_curate"] = True
             s.save_rules(c, 1, prefs)
-        with (patch("llm.load_config", return_value={"model": "mock"}),
-              patch("llm.configured", return_value=True),
-              patch("editor.model", return_value='{"picked":[{"id":5},{"id":4}]}') as model):
+        with (patch("labbrief.llm.load_config", return_value={"model": "mock"}),
+              patch("labbrief.llm.configured", return_value=True),
+              patch("labbrief.recommendations.editor.model", return_value='{"picked":[{"id":5},{"id":4}]}') as model):
             editor.curate_user(1, force=True)
         model.assert_called_once()
         payload = model.call_args.args[1]

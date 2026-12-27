@@ -7,7 +7,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import requests
 
-import zotero_local as z
+from labbrief.zotero import zotero_local as z
 
 
 def record(key, **fields):

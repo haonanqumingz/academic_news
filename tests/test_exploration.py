@@ -7,10 +7,8 @@ from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 
-import editions
-import editor
-import research_projects
-import store as s
+from labbrief import editions, store as s
+from labbrief.recommendations import editor, research_projects
 
 
 class Exploration(unittest.TestCase):
@@ -19,7 +17,7 @@ class Exploration(unittest.TestCase):
         self.addCleanup(stack.close)
         home = Path(stack.enter_context(tempfile.TemporaryDirectory()))
         stack.enter_context(patch.multiple(s, DATA=home, DB=home / "local.sqlite3", PERSONAL=True, DEMO=False))
-        stack.enter_context(patch("llm.load_config", return_value=None))
+        stack.enter_context(patch("labbrief.llm.load_config", return_value=None))
         stack.enter_context(patch("requests.sessions.Session.send", side_effect=AssertionError("offline")))
         s.init()
         self.c = stack.enter_context(s.db())
@@ -92,7 +90,7 @@ class Exploration(unittest.TestCase):
         ranking.semantic[other] = (-0.8, ["negative"])
         self.assertEqual([p["id"] for p in self.picks(items=items, ranking=ranking)], normal)
         self.pref["smart_curate"] = True
-        with patch("editor.get_curation", return_value={"picked": [{"id": i} for i in normal]}):
+        with patch("labbrief.recommendations.editor.get_curation", return_value={"picked": [{"id": i} for i in normal]}):
             self.assertEqual([p["id"] for p in self.picks()], normal)
 
     def test_saved_last_slot_is_protected(self):

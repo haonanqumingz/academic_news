@@ -7,9 +7,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import llm
-import store as s
-import websearch
+from labbrief import llm, store as s
+from labbrief.feeds import websearch
 
 
 class ConfigTests(unittest.TestCase):

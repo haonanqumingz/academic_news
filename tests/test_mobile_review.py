@@ -4,7 +4,7 @@ import json
 import unittest
 from unittest.mock import patch
 
-import mobile_review as review
+from labbrief.notifications import mobile_review as review
 
 
 QUOTE = "The interface conductance increased by 12% at 300 K."

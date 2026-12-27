@@ -7,9 +7,8 @@ from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 
-import editions
-import editor
-import store as s
+from labbrief import editions, store as s
+from labbrief.recommendations import editor
 
 
 class RecommendationQuality(unittest.TestCase):
@@ -18,7 +17,7 @@ class RecommendationQuality(unittest.TestCase):
         self.addCleanup(stack.close)
         home = Path(stack.enter_context(tempfile.TemporaryDirectory()))
         stack.enter_context(patch.multiple(s, DATA=home, DB=home / "personal.sqlite3", DEMO=False, PERSONAL=True))
-        stack.enter_context(patch("llm.load_config", return_value=None))
+        stack.enter_context(patch("labbrief.llm.load_config", return_value=None))
         stack.enter_context(patch("requests.sessions.Session.send", side_effect=AssertionError("offline")))
         s.init()
         self.c = stack.enter_context(s.db())
@@ -100,7 +99,7 @@ class RecommendationQuality(unittest.TestCase):
         other = self.add("Different contacts on SiC")
         self.pref["smart_curate"] = True
         picked = {"picked": [{"id": first}, {"id": other}]}
-        with patch("editor.get_curation", return_value=picked):
+        with patch("labbrief.recommendations.editor.get_curation", return_value=picked):
             rows, _ = editor.selection(self.c, 1, self.pref)
         self.assertEqual([p["id"] for p in rows], [other])
 
@@ -123,10 +122,10 @@ class RecommendationQuality(unittest.TestCase):
                    "date": (s.now().date() - dt.timedelta(days=1)).isoformat(), "gist": ""}]
         self.issue(old, 1)
         self.c.commit()
-        with (patch("llm.load_config", return_value={"model": "mock"}),
-              patch("llm.configured", return_value=True), patch("websearch.configured", return_value=False),
-              patch("editor.recent_memory", return_value=memory),
-              patch("editor.model", return_value=s.pack({"picked": [{"id": other}]})) as model):
+        with (patch("labbrief.llm.load_config", return_value={"model": "mock"}),
+              patch("labbrief.llm.configured", return_value=True), patch("labbrief.feeds.websearch.configured", return_value=False),
+              patch("labbrief.recommendations.editor.recent_memory", return_value=memory),
+              patch("labbrief.recommendations.editor.model", return_value=s.pack({"picked": [{"id": other}]})) as model):
             editor.curate_user(1, force=True)
         model.assert_called_once()
         self.assertEqual([r["id"] for r in model.call_args.args[1]["candidates"]], [other])

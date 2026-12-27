@@ -3,8 +3,8 @@
 import unittest
 from copy import deepcopy
 
-import semantic
-import store as s
+from labbrief import store as s
+from labbrief.recommendations import semantic
 
 
 def paper(title, action=None, stars=0, **fields):

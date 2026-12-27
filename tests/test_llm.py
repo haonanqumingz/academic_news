@@ -9,10 +9,9 @@ from unittest.mock import MagicMock, patch
 
 from fastapi.testclient import TestClient
 
-import editor
-import llm
 import server
-import store as s
+from labbrief import llm, store as s
+from labbrief.recommendations import editor
 
 
 def _fake_resp(payload, status_code=200):
@@ -86,28 +85,28 @@ class LlmTests(unittest.TestCase):
     def test_protocols_and_think_strip(self):
         # OpenAI compatible
         cfg_oai = {"baseUrl": "https://api.deepseek.com/v1", "model": "deepseek-chat", "protocol": "openai", "apiKey": "k1"}
-        with patch("llm.requests.post", return_value=_fake_resp({"choices": [{"message": {"content": "<think>plan</think>OK"}}]})) as m:
+        with patch("labbrief.llm.requests.post", return_value=_fake_resp({"choices": [{"message": {"content": "<think>plan</think>OK"}}]})) as m:
             self.assertEqual(llm.chat(cfg_oai, "sys", "hi"), "OK")
             self.assertEqual(m.call_args.args[0], "https://api.deepseek.com/v1/chat/completions")
             self.assertEqual(m.call_args.kwargs["headers"]["Authorization"], "Bearer k1")
 
         # Claude
         cfg_cl = {"baseUrl": "https://api.anthropic.com", "model": "claude-haiku-4-5", "protocol": "claude", "apiKey": "k2"}
-        with patch("llm.requests.post", return_value=_fake_resp({"content": [{"type": "text", "text": "Hello"}]})) as m:
+        with patch("labbrief.llm.requests.post", return_value=_fake_resp({"content": [{"type": "text", "text": "Hello"}]})) as m:
             self.assertEqual(llm.chat(cfg_cl, "sys", "hi"), "Hello")
             self.assertEqual(m.call_args.args[0], "https://api.anthropic.com/v1/messages")
             self.assertEqual(m.call_args.kwargs["headers"]["x-api-key"], "k2")
 
         # Gemini native
         cfg_gm = {"baseUrl": "https://generativelanguage.googleapis.com/v1beta", "model": "gemini-2.5-flash", "protocol": "gemini", "apiKey": "k3"}
-        with patch("llm.requests.post", return_value=_fake_resp({"candidates": [{"content": {"parts": [{"text": "Hi"}]}}]})) as m:
+        with patch("labbrief.llm.requests.post", return_value=_fake_resp({"candidates": [{"content": {"parts": [{"text": "Hi"}]}}]})) as m:
             self.assertEqual(llm.chat(cfg_gm, "sys", "hi"), "Hi")
             self.assertIn("models/gemini-2.5-flash:generateContent", m.call_args.args[0])
             self.assertEqual(m.call_args.kwargs["params"]["key"], "k3")
 
         # MiMo
         cfg_mm = {"baseUrl": "https://api.xiaomimimo.com/v1", "model": "mimo-v2-flash", "protocol": "mimo", "apiKey": "k4"}
-        with patch("llm.requests.post", return_value=_fake_resp({"choices": [{"message": {"content": "Yo"}}]})) as m:
+        with patch("labbrief.llm.requests.post", return_value=_fake_resp({"choices": [{"message": {"content": "Yo"}}]})) as m:
             self.assertEqual(llm.chat(cfg_mm, "sys", "hi"), "Yo")
             self.assertEqual(m.call_args.kwargs["headers"]["api-key"], "k4")
 
@@ -136,8 +135,8 @@ class LlmTests(unittest.TestCase):
             ensure_ascii=False,
         )
         with (
-            patch("editor.fetch_article_image", return_value=""),
-            patch("llm.requests.post", return_value=_fake_resp({"choices": [{"message": {"content": reply_json}}]})),
+            patch("labbrief.recommendations.editor.fetch_article_image", return_value=""),
+            patch("labbrief.llm.requests.post", return_value=_fake_resp({"choices": [{"message": {"content": reply_json}}]})),
         ):
             res = c2.post(f"/api/doc/{self.doc_id}/summarize", json={})
         self.assertEqual(res.status_code, 200)
@@ -181,7 +180,7 @@ class LlmTests(unittest.TestCase):
             self.assertIn("暂无摘要", rejected[no_abs])
 
     def test_poster_endpoint_and_index_commands(self):
-        import wecom
+        from labbrief.notifications import wecom
 
         with s.db() as c:
             tok1 = s.temp_token(c, 1, "session", 3600)

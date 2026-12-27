@@ -10,10 +10,9 @@ from unittest.mock import patch
 
 import httpx
 
-import editions
-import editor
 import server
-import store as s
+from labbrief import editions, store as s
+from labbrief.recommendations import editor
 
 
 def sample():
@@ -32,8 +31,8 @@ class Recommendations(unittest.IsolatedAsyncioTestCase):
         stack.enter_context(patch.object(server, "COOKIE", "lab_personal"))
         stack.enter_context(patch.object(server.app.state, "learning_preview", None))
         stack.enter_context(patch("requests.sessions.Session.request", side_effect=AssertionError("offline")))
-        stack.enter_context(patch("editor.trigger_enrich_user"))
-        self.learn = stack.enter_context(patch("zotero_learning.learn", side_effect=lambda key: sample()))
+        stack.enter_context(patch("labbrief.recommendations.editor.trigger_enrich_user"))
+        self.learn = stack.enter_context(patch("labbrief.zotero.zotero_learning.learn", side_effect=lambda key: sample()))
         self.api = httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app),
                                      base_url="http://127.0.0.1:18488", headers={"X-Lab": "1"})
         self.addAsyncCleanup(self.api.aclose)
@@ -62,7 +61,7 @@ class Recommendations(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.json(), {"enabled": True, "active": data["preview"]})
 
     async def test_preview_does_not_apply_and_rules_still_filter(self):
-        with patch("zotero_learning.collections", return_value=[{"key": "ABCD1234", "name": "测试"}]):
+        with patch("labbrief.zotero.zotero_learning.collections", return_value=[{"key": "ABCD1234", "name": "测试"}]):
             result = (await self.api.get("/api/learning/collections")).json()
             self.assertEqual(result["collections"][0]["key"], "ABCD1234")
         data = await self.preview()
@@ -125,10 +124,10 @@ class Recommendations(unittest.IsolatedAsyncioTestCase):
             s.save_rules(c, 1, self.rules)
         reply = json.dumps({"picked": [{"id": 2}, {"id": 1}]})
         with (
-            patch("llm.load_config", return_value={"model": "mock"}),
-            patch("llm.configured", return_value=True),
-            patch("websearch.configured", return_value=False),
-            patch("editor.model", return_value=reply) as model,
+            patch("labbrief.llm.load_config", return_value={"model": "mock"}),
+            patch("labbrief.llm.configured", return_value=True),
+            patch("labbrief.feeds.websearch.configured", return_value=False),
+            patch("labbrief.recommendations.editor.model", return_value=reply) as model,
         ):
             editor.curate_user(1, force=True)
         payload = model.call_args.args[1]
@@ -139,7 +138,7 @@ class Recommendations(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([x["id"] for x in editor.selection(c, 1)[0]], [1, 2])
 
     async def test_personal_session_and_visibility_required(self):
-        with patch("open_access.lookup", return_value={"state": "missing"}) as lookup:
+        with patch("labbrief.papers.open_access.lookup", return_value={"state": "missing"}) as lookup:
             self.assertEqual((await self.api.post("/api/reading/oa/6")).status_code, 400)
             self.assertEqual((await self.api.post("/api/reading/oa/1")).status_code, 403)
             self.assertEqual((await self.api.post("/api/item/1/want")).status_code, 200)
@@ -209,10 +208,10 @@ class Recommendations(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([x["id"] for x in editor.selection(c, 1)[0]], [1, 2])
             s.mark_reading(c, 1, 4, "dismiss")
         with (
-            patch("llm.load_config", return_value={"model": "mock"}),
-            patch("llm.configured", return_value=True),
-            patch("websearch.configured", return_value=False),
-            patch("editor.model", return_value=json.dumps({"picked": picks})) as model,
+            patch("labbrief.llm.load_config", return_value={"model": "mock"}),
+            patch("labbrief.llm.configured", return_value=True),
+            patch("labbrief.feeds.websearch.configured", return_value=False),
+            patch("labbrief.recommendations.editor.model", return_value=json.dumps({"picked": picks})) as model,
         ):
             editor.curate_user(1, force=True)
         prompt = model.call_args.args[1]

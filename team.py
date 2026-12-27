@@ -34,7 +34,7 @@ def main():
     import uvicorn
 
     import server
-    import store as s
+    from labbrief import store as s
 
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         # Bind before issuing a token so a second launch cannot invalidate it.

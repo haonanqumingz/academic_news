@@ -9,14 +9,11 @@ import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
-import ai4mat
-import delivery
-import editions
-import editor
 import server
-import sources
-import store as s
-import wxfeeds
+from labbrief import editions, store as s
+from labbrief.feeds import ai4mat, sources, wxfeeds
+from labbrief.notifications import delivery
+from labbrief.recommendations import editor
 
 FEED = "gh_abcd01234567.xml"
 XML = """<rss><channel>
@@ -36,7 +33,7 @@ class Feeds(unittest.TestCase):
             patch.dict(
                 os.environ, LAB_DELIVERY_UIDS="1", LAB_SEND="1", LAB_BOT="1", LAB_WEB_CATCHUP="1"
             ),
-            patch("sources.fetch", return_value=XML),
+            patch("labbrief.feeds.sources.fetch", return_value=XML),
         ]:
             mock = scope.start()
             self.addCleanup(scope.stop)
@@ -161,7 +158,7 @@ class Feeds(unittest.TestCase):
             c.execute("UPDATE wecom_config SET room='test-group'")
             s.put(c, dict(type="ai", title="Public news"), 0, "manual")
         wxfeeds.change(1, FEED, "follow", "paper")
-        with patch("wecom.client", new=AsyncMock()) as bot:
+        with patch("labbrief.notifications.wecom.client", new=AsyncMock()) as bot:
             bot.send_message.return_value = {"errcode": 0}
             asyncio.run(delivery.tick(self.at))
             asyncio.run(delivery.tick(self.at))

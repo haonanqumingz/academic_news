@@ -7,9 +7,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-import store as s
-import wechrss
-import wxfeeds
+from labbrief import store as s
+from labbrief.feeds import wechrss, wxfeeds
 
 SHORT_LINK = "https://mp.weixin.qq.com/s/article_demo_1"
 LONG_LINK = "https://mp.weixin.qq.com/s?__biz=MzA3NTA4MzA0NQ==&mid=2650000001&idx=1&sn=abc123&chksm=junk"
@@ -120,7 +119,7 @@ class WechRssTests(unittest.TestCase):
             client.initialize_feature.return_value = weread_auth.SessionInitResult()
             return client
 
-        with patch("wechrss._auth_client", return_value=fake_auth_factory("10001", "用户甲")):
+        with patch("labbrief.feeds.wechrss._auth_client", return_value=fake_auth_factory("10001", "用户甲")):
             wechrss.start_login(1)
             for _ in range(40):
                 st = wechrss.status(1)
@@ -140,7 +139,7 @@ class WechRssTests(unittest.TestCase):
         self.assertNotIn("eink334691225", serialized)
 
         # User 2 logs in independently
-        with patch("wechrss._auth_client", return_value=fake_auth_factory("20002", "用户乙")):
+        with patch("labbrief.feeds.wechrss._auth_client", return_value=fake_auth_factory("20002", "用户乙")):
             wechrss.start_login(2)
             for _ in range(40):
                 if wechrss.status(2)["loggedIn"]:
@@ -235,7 +234,7 @@ class WechRssTests(unittest.TestCase):
                 c.execute("UPDATE wechrss_cache SET checked=0")
             fake_auth = MagicMock()
             fake_auth.refresh.return_value = _make_creds("20002", "用户乙", token="tok_renewed")
-            with patch("wechrss._auth_client", return_value=fake_auth):
+            with patch("labbrief.feeds.wechrss._auth_client", return_value=fake_auth):
                 res_sync = wxfeeds.sync(r2["feed"], 2)
             self.assertIsNone(res_sync["error"])
             self.assertEqual(res_sync["count"], 10)

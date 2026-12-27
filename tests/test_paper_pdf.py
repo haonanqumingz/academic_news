@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 import requests
 
-import paper_pdf as pdf
+from labbrief.papers import paper_pdf as pdf
 
 URL = "https://arxiv.org/pdf/2401.12345v2"
 DATA = b"%PDF-1.7\nsynthetic test bytes\n%%EOF\r\n"

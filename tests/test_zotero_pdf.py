@@ -9,8 +9,8 @@ from urllib.parse import urlsplit
 
 import requests
 
-import store as s
-import zotero_local as z
+from labbrief import store as s
+from labbrief.zotero import zotero_local as z
 
 
 def record(key, **data):

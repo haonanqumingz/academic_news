@@ -12,15 +12,13 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 
-import delivery
-import editions
-import editor
 import labris
 import manage
 import server
-import sources
-import store as s
-import wecom
+from labbrief import editions, store as s
+from labbrief.feeds import sources
+from labbrief.notifications import delivery, wecom
+from labbrief.recommendations import editor
 
 
 class Lab(unittest.TestCase):
@@ -124,7 +122,7 @@ class Lab(unittest.TestCase):
                 raise TimeoutError()
             return [dict(title="A new story", type="ai", url="https://example.net", source="OpenAI")]
 
-        with patch("editor.read_source", read):
+        with patch("labbrief.recommendations.editor.read_source", read):
             editor.refresh(["hf", "openai"])
         with s.db() as c:
             self.assertEqual(
@@ -181,7 +179,7 @@ class Lab(unittest.TestCase):
             with s.db() as c:
                 s.put(c, dict(title="Wake-up story", type="ai", source="OpenAI"), 0, "openai")
 
-        with patch("delivery.refresh", side_effect=collect) as refresh:
+        with patch("labbrief.notifications.delivery.refresh", side_effect=collect) as refresh:
             asyncio.run(delivery.resume_demo(self.at))
             refresh.assert_awaited_once()
         with s.db() as c:
@@ -224,7 +222,7 @@ class Lab(unittest.TestCase):
             "abstract": "<jats:p>Example text</jats:p>",
         }
         with patch(
-            "sources.request_crossref", return_value={"items": [row, dict(row, ISSN=["unrelated"])]}
+            "labbrief.feeds.sources.request_crossref", return_value={"items": [row, dict(row, ISSN=["unrelated"])]}
         ):
             rows = sources.read_source("jctc")
             self.assertEqual(len(rows), 1)
@@ -364,8 +362,8 @@ class Lab(unittest.TestCase):
                 s.save_rules(c, uid, p)
         transport = AsyncMock(return_value="accepted")
         with (
-            patch("editor.model_ready", return_value=True),
-            patch("editor.analyze_week", return_value="归纳完成") as ai,
+            patch("labbrief.recommendations.editor.model_ready", return_value=True),
+            patch("labbrief.recommendations.editor.analyze_week", return_value="归纳完成") as ai,
         ):
             asyncio.run(delivery.tick(self.at, transport))
             self.assertEqual(ai.call_count, 3)
@@ -386,7 +384,7 @@ class Lab(unittest.TestCase):
             self.assertEqual(editor.week(c, 1, self.at + dt.timedelta(days=7))["entries"][0]["id"], 1)
 
     def test_model_requires_evidence(self):
-        with patch("editor.model") as model:
+        with patch("labbrief.recommendations.editor.model") as model:
             with self.assertRaises(ValueError):
                 editor.summarize({"type": "paper", "excerpt": "Only a title", "evidence": "仅题录"})
             model.assert_not_called()

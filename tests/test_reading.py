@@ -10,9 +10,9 @@ from urllib.parse import unquote
 
 import httpx
 
-import reading_notes
 import server
-import store as s
+from labbrief import store as s
+from labbrief.papers import reading_notes
 
 
 class ReadingTests(unittest.IsolatedAsyncioTestCase):
@@ -38,7 +38,7 @@ class ReadingTests(unittest.IsolatedAsyncioTestCase):
         launch = patch("os.startfile", create=True)
         self.launch = launch.start()
         self.addCleanup(launch.stop)
-        lookup = patch("zotero_local.status_many")
+        lookup = patch("labbrief.zotero.zotero_local.status_many")
         self.lookup = lookup.start()
         self.addCleanup(lookup.stop)
         self.lookup.return_value = {"1": {"state": "existing", "key": "ABCD1234", "pdf": True}}

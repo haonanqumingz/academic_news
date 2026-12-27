@@ -9,9 +9,9 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 
-import delivery
 import server
-import store as s
+from labbrief import store as s
+from labbrief.notifications import delivery
 
 
 class PersonalTests(unittest.IsolatedAsyncioTestCase):
@@ -125,7 +125,7 @@ class PersonalTests(unittest.IsolatedAsyncioTestCase):
         path = "/api/ablesci/checkin"
         before = dt.datetime(2026, 12, 25, 15, 59, 59, tzinfo=dt.timezone.utc).astimezone(s.CN)
         mark = {"date": "2026-12-25", "checked": True}
-        with patch("store.now", return_value=before) as clock:
+        with patch("labbrief.store.now", return_value=before) as clock:
             self.assertFalse((await self.api.get("/api/ablesci")).json()["checked"])
             for checked in (True, True, False, True):
                 result = await self.api.post(path, json={**mark, "checked": checked})
@@ -175,12 +175,12 @@ class PersonalTests(unittest.IsolatedAsyncioTestCase):
     async def test_manual_sync_after_missed_empty_edition(self):
         await self.open_app()
         late = self.at + dt.timedelta(hours=2)
-        with patch("delivery.refresh", new_callable=AsyncMock) as refresh:
+        with patch("labbrief.notifications.delivery.refresh", new_callable=AsyncMock) as refresh:
             await delivery.resume_demo(late)
             refresh.assert_not_called()
         self.assertIsNone((await self.api.get("/api/dashboard")).json()["today"])
         paper = {"title": "SiC thermal conductivity", "type": "paper", "source": "PRL"}
-        with patch("editor.read_source", return_value=[paper]), patch("store.now", return_value=late):
+        with patch("labbrief.recommendations.editor.read_source", return_value=[paper]), patch("labbrief.store.now", return_value=late):
             response = await self.api.post("/api/admin/refresh?code=prl")
         self.assertEqual(response.status_code, 200)
         view = (await self.api.get("/api/dashboard")).json()
@@ -192,8 +192,8 @@ class PersonalTests(unittest.IsolatedAsyncioTestCase):
         late = self.at + dt.timedelta(hours=1)
         paper = {"type": "paper", "title": "Phonon transport in silicon carbide"}
         with (
-            patch("editor.read_source", return_value=[paper]) as fetch,
-            patch("store.now", return_value=late),
+            patch("labbrief.recommendations.editor.read_source", return_value=[paper]) as fetch,
+            patch("labbrief.store.now", return_value=late),
         ):
             await delivery.refresh()
         self.assertEqual(
@@ -220,7 +220,7 @@ class PersonalTests(unittest.IsolatedAsyncioTestCase):
     async def test_api_key_and_private_snippets_never_trigger_unrequested_calls(self):
         await self.open_app()
         cfg = {"provider": "ollama", "model": "local"}
-        with patch("editor.trigger_enrich_user") as trigger:
+        with patch("labbrief.recommendations.editor.trigger_enrich_user") as trigger:
             self.assertFalse((await self.api.post("/api/llm/config", json=cfg)).json()["autoDaily"])
             with s.db() as c:
                 snippet = dict(

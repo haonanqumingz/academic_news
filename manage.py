@@ -5,10 +5,10 @@ import sqlite3
 import sys
 from pathlib import Path
 
-import editor
 import labris
-import store as s
-from sources import SOURCES
+from labbrief import store as s
+from labbrief.feeds.sources import SOURCES
+from labbrief.recommendations import editor
 
 
 def copy_database(source, target):

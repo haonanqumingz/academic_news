@@ -7,8 +7,8 @@ import unittest
 from copy import deepcopy
 from unittest.mock import patch
 
-import adaptive_weights as adaptive
-import store as s
+from labbrief import store as s
+from labbrief.recommendations import adaptive_weights as adaptive
 
 NOW = dt.datetime(2026, 9, 5, 12, tzinfo=s.CN)
 

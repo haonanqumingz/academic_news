@@ -10,10 +10,9 @@ from unittest.mock import patch
 
 import httpx
 
-import editions
-import editor
 import server
-import store as s
+from labbrief import editions, store as s
+from labbrief.recommendations import editor
 
 
 class ReadingStates(unittest.IsolatedAsyncioTestCase):
@@ -25,7 +24,7 @@ class ReadingStates(unittest.IsolatedAsyncioTestCase):
         enter(patch.dict(os.environ, LAB_DESKTOP_TOKEN="example", LAB_MODEL=""))
         enter(patch.multiple(s, PERSONAL=True, DEMO=False, DATA=home, DB=home / "personal.sqlite3"))
         enter(patch.object(server, "COOKIE", "lab_personal"))
-        enter(patch("editor.trigger_enrich_user"))
+        enter(patch("labbrief.recommendations.editor.trigger_enrich_user"))
         self.send = enter(patch("requests.sessions.Session.send", side_effect=AssertionError("offline")))
         self.api = httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app),
                                      base_url="http://127.0.0.1:18488", headers={"X-Lab": "1"})

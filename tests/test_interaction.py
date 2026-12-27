@@ -9,12 +9,10 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 
-import delivery
-import editor
-import interaction
 import server
-import store as s
-import wecom
+from labbrief import store as s
+from labbrief.notifications import delivery, interaction, wecom
+from labbrief.recommendations import editor
 
 
 def frame(who="u1", group="room", text="", task=None, nested=True):

@@ -2,7 +2,7 @@
 
 研讯按你的研究方向筛选新论文，生成每日晨报。每个科研项目会根据你的收藏、评分和「不感兴趣」反馈单独调整推荐。
 
-**[下载 Windows 免安装版 0.11.0（x64）](https://github.com/haonanqumingz/academic_news/releases/download/v0.11.0/LabBrief-0.11.0-windows-x64.zip)**　·　[版本说明](https://github.com/haonanqumingz/academic_news/releases/tag/v0.11.0)　·　[使用手册](Windows-Readme.txt)
+**[下载 Windows 免安装版 0.11.0（x64）](https://github.com/haonanqumingz/academic_news/releases/download/v0.11.0/LabBrief-0.11.0-windows-x64.zip)**　·　[版本说明](https://github.com/haonanqumingz/academic_news/releases/tag/v0.11.0)　·　[使用手册](docs/Windows-Readme.txt)
 
 适用于 Windows 10 / 11 x64。使用系统 WebView2，无需安装 Python。当前试用版未签名。
 
@@ -16,4 +16,4 @@
 
 **微信晨报**默认关闭。在「订阅设置 → 文献工具」配置 Server酱，可选原题与链接、本地导读或中文解读。中文解读需配置模型，可能产生费用。
 
-[从源码构建](GUIDE.md#windows-开发与打包)　·　[课题组部署与备份](GUIDE.md#本机课题组版与企业微信)　·　[原项目 zzzy5460/academic_news](https://github.com/zzzy5460/academic_news)
+[从源码构建](docs/GUIDE.md#windows-开发与打包)　·　[课题组部署与备份](docs/GUIDE.md#本机课题组版与企业微信)　·　[原项目 zzzy5460/academic_news](https://github.com/zzzy5460/academic_news)
