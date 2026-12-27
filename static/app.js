@@ -9,8 +9,10 @@ const titles = { paper: "专业论文", ai: "AI 新闻" },
     home: "我的晨报",
     library: "全部资讯",
     wechat: "公众号",
+    ablesci: "科研通",
     group: "群内推荐",
     saved: "我的收藏",
+    insights: "科研洞察",
     shared: "我的分享",
     week: "每周回顾",
     prefs: "订阅设置",
@@ -24,10 +26,13 @@ let db,
   term = "",
   limit = 15,
   team = false,
+  personalMode = false,
   timer,
   draft,
   risText = "",
   weekData,
+  readingTab = "all",
+  projectFilter = "",
   feedMode = "all",
   busy = false,
   activeEdition = null,
@@ -76,9 +81,9 @@ function columnFor(o) {
 
 function groupIntoColumns(items) {
   const defs = [
-    ["journal", "顶刊正式发表"],
+    ["journal", personalMode ? "期刊与个人收录" : "顶刊正式发表"],
     ["news", "高校新闻与公众号"],
-    ["arxiv", "arXiv 一手前沿"],
+    ["arxiv", personalMode ? "预印本" : "arXiv 一手前沿"],
     ["ai", "AI 前沿动态"],
   ];
   const map = new Map(defs.map(([k, label]) => [k, { key: k, label, items: [] }]));
@@ -96,10 +101,15 @@ const esc = (x) =>
   );
 
 const paths = {
+  ablesci: "M3 5h7l2 2h9v13H3zM8 13l3 3 5-5",
   wechat: "M3 4h18v13H9l-5 4v-4H3zM7 9h10M7 13h6",
   home: "M3 18h18M6 21h12M12 3v3M3 7l2 2M21 7l-2 2M2 14h2m16 0h2M7 15a5 5 0 0 1 10 0",
   library: "M4 4h6v16H4zM14 5l4-1 3 15-4 1zM5 8h4",
   saved: "M6 3h12v18l-6-4-6 4z",
+  insights: "M3 3v18h18M7 17v-5m5 5V7m5 10V4",
+  want: "M12 6Q8 3 2 5v15q6-2 10 1 4-3 10-1V5q-6-2-10 1v15",
+  read: "M4 12l5 5L20 6",
+  rating: "m12 2 3.1 6.3 7 .99-5.05 4.93 1.19 6.96L12 17.9l-6.24 3.28 1.19-6.96L1.9 9.29l7-.99z",
   shared:
     "M4 12a3 3 0 1 0 6 0 3 3 0 1 0-6 0M14 5a3 3 0 1 0 6 0 3 3 0 1 0-6 0M14 19a3 3 0 1 0 6 0 3 3 0 1 0-6 0M10 10l4-3m-4 7 4 3",
   week: "M4 6h16v15H4zM8 3v5m8-5v5M4 11h16m-12 5h3m3 0h2",
@@ -135,8 +145,34 @@ const tag = (t, cls = "") => `<span class="tag ${cls}">${esc(t)}</span>`;
 
 const rubric = (t) => `<span class="rubric topic-${t}">${titles[t]}</span>`;
 
-const ext = (url, label = "阅读原文") =>
-  /^https?:\/\//i.test(url)
+const markLabels = { save: "收藏", want: "想读", read: "已读", rated: "已评价", dismiss: "不感兴趣" };
+const ratingLabels = ["未评价", "没有帮助", "帮助较少", "一般", "有帮助", "很有帮助"];
+const emptyReading = {
+  save: "还没有收藏。点击条目上的「收藏」即可保留。",
+  want: "还没有想读的论文。标为想读后，可在详情里选择获取全文。",
+  read: "读完一篇论文后，点「已读」就能在这里回顾。",
+  rated: "还没有评价。在已读论文的详情里点亮星星，即可记录它对你的帮助。",
+  dismiss: "还没有标记为「不感兴趣」的论文。以后可在这里恢复。",
+};
+const isPaper = (o) => personalMode && o?.topic === "paper" && o.type === "paper" && !o.wx;
+const wantsPaper = (o) => isPaper(o) && !!o.activity.want && !o.activity.dismiss;
+
+// Never use a snapshot's old reading state to authorize a PDF link.
+function isPdfUrl(url) {
+  if (!personalMode || !url) return false;
+  try {
+    url = decodeURIComponent(url);
+  } catch {
+    // A malformed escape elsewhere in the URL need not hide an obvious PDF suffix.
+  }
+  return /\.pdf(?:[/?#&;]|$)|\/(?:e?pdf|pdfdirect)(?:[/?#]|$)|[?&]pdf(?:=|&|$)|[?&](?:format|type)=pdf(?:[&#]|$)/i.test(url);
+}
+
+const canLink = (url, o) =>
+  /^https?:\/\//i.test(url) && (!isPdfUrl(url) || (o && wantsPaper(get(o.id))));
+
+const ext = (url, label = "阅读原文", o) =>
+  canLink(url, o)
     ? `<a class="ext-link" rel="noreferrer noopener" target="_blank" href="${esc(url)}">${esc(label)}${icon("up")}</a>`
     : "";
 
@@ -202,7 +238,7 @@ async function api(path, data) {
 const get = (id) => db.items.find((i) => i.id === Number(id));
 const pref = () => (team ? db.groupRules : db.rules);
 const topicList = () => Object.keys(titles).filter((k) => db.modules[k]);
-const mine = () => db.personal.map((r) => ({ ...get(r.id), reason: r.reason }));
+const mine = () => db.personal.map((r) => ({ ...get(r.id), reason: r.reason, exploration: r.exploration }));
 
 function formatToday() {
   if (!db?.time) return "";
@@ -216,6 +252,14 @@ function formatToday() {
 }
 
 function login(join = false) {
+  if (personalMode) {
+    clearTimeout(refreshTimer);
+    clearTimeout(enrichTimer);
+    root.innerHTML = `<div class="login-wrap"><section class="login sheet stack">${brand}
+      <h1>请重新打开研讯</h1><p class="sub">本机会话已失效。请从系统托盘退出研讯，再双击启动器。</p>
+    </section></div>`;
+    return;
+  }
   root.innerHTML = `<div class="login-wrap"><form class="login sheet stack" id="login">${brand}
   <div class="login-head"><h1>${join ? "激活个人账号" : "登录课题组阅读室"}</h1><p class="sub">${join ? "输入管理员分发的一次性邀请码并设定口令。" : "面向课题组成员的文献晨报与研究情报摘编。"}</p></div>
   <label>${join ? "一次性邀请码" : "成员名"}<input name="${join ? "invite" : "name"}" autocomplete="${join ? "off" : "username"}" required></label>
@@ -225,7 +269,12 @@ function login(join = false) {
 }
 
 async function boot() {
-  const { demo } = await api("mode");
+  const { demo, personal } = await api("mode");
+  personalMode = Boolean(personal);
+  if (personalMode) {
+    document.title = "研讯 · 个人版";
+    Object.assign(routes, { library: "文献库", log: "往期存档", admin: "信息源" });
+  }
   if (demo) {
     try {
       db = await api("dashboard");
@@ -244,11 +293,42 @@ async function boot() {
 }
 
 let enrichTimer = 0;
+let refreshTimer = 0;
+let dashboardRevision = 0;
+
+// Only redraw reading views while a local sync is running. Preserve open forms and search focus.
+function followRefresh() {
+  clearTimeout(refreshTimer);
+  if (!personalMode || !db.refreshing || !["home", "library", "admin"].includes(view)) return;
+  const reading = view;
+  const paused = () => busy || modal.open || dateMenuOpen || view !== reading ||
+    $(".drawer.open, .brief-popup:not([hidden])") || document.activeElement === $("#search");
+  refreshTimer = setTimeout(async () => {
+    if (paused()) return followRefresh();
+    try {
+      const revision = dashboardRevision;
+      const next = await api("dashboard");
+      if (revision !== dashboardRevision || paused()) return followRefresh();
+      db = next;
+      if (db.refreshing) followRefresh();
+      else {
+        draw();
+        toast("同步结束，可在「信息源」查看各来源状态");
+      }
+    } catch (e) {
+      toast(e.message);
+    }
+  }, 2000);
+}
 
 async function reload() {
   clearTimeout(enrichTimer);
-  db = await api("dashboard");
+  const revision = ++dashboardRevision;
+  const next = await api("dashboard");
+  if (revision !== dashboardRevision) return;
+  db = next;
   if (view === "week") weekData = await api("week?group=" + team);
+  if (view === "insights") invalidateInsights();
   draw();
   if (db.enriching) {
     enrichTimer = setTimeout(() => {
@@ -257,7 +337,8 @@ async function reload() {
   }
 }
 
-async function go(pageName) {
+async function go(pageName, state = "all") {
+  if (pageName === "ablesci" && personalMode) db.ablesci = await api("ablesci");
   view = pageName;
   team = false;
   topic = "all";
@@ -266,11 +347,30 @@ async function go(pageName) {
   limit = 15;
   draft = null;
   if (pageName === "home") activeEdition = null;
+  if (personalMode && pageName === "insights") {
+    insights.list = null;
+    invalidateInsights();
+  }
+  if (personalMode && pageName === "library") readingTab = state;
   dateMenuOpen = false;
   modal.close();
   window.scrollTo({ top: 0, behavior: "instant" });
   if (view === "week") weekData = await api("week");
   draw();
+}
+
+function searchLibrary(value) {
+  term = value.trim();
+  limit = 15;
+  topic = "all";
+  feedMode = "all";
+  if (personalMode ? view !== "library" : !["home", "library", "saved", "group", "shared"].includes(view)) {
+    view = "library";
+    readingTab = "all";
+    team = false;
+    draft = null;
+  }
+  page();
 }
 
 function syncNav() {
@@ -280,27 +380,77 @@ function syncNav() {
     if (active) el.setAttribute("aria-current", "page");
     else el.removeAttribute("aria-current");
   });
+  $("#moreTrigger")?.classList.toggle("active", !!$("#morePanel [aria-current='page']"));
+}
+
+function briefTools(id, label, contents) {
+  const nav = id === "more";
+  return `<div class="brief-tools">
+    <button type="button" id="${id}Trigger" class="${nav ? "nav-tab" : "icon-btn"}" aria-expanded="false" aria-controls="${id}Panel"
+        data-act="briefTools:${id}" aria-label="${label}" title="${label}">
+      ${nav ? label + '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg>' : icon("more")}
+    </button>
+    <div id="${id}Panel" class="brief-popup" role="group" aria-label="${label}" hidden>${contents}</div>
+  </div>`;
+}
+
+function closeBriefTools(focus = false) {
+  const panel = $(".brief-popup:not([hidden])");
+  if (!panel) return;
+  const trigger = panel.previousElementSibling;
+  panel.hidden = true;
+  trigger.setAttribute("aria-expanded", "false");
+  if (focus) trigger.focus({ preventScroll: true });
+}
+
+function toggleBriefTools(id, last = false) {
+  if (dateMenuOpen) {
+    dateMenuOpen = false;
+    page();
+  }
+  const panel = $("#" + id + "Panel");
+  const open = panel.hidden;
+  closeBriefTools(true);
+  if (!open) return;
+  panel.hidden = false;
+  panel.previousElementSibling.setAttribute("aria-expanded", "true");
+  const items = panel.querySelectorAll("button:enabled");
+  items[last ? items.length - 1 : 0]?.focus({ preventScroll: true });
+}
+
+function normalizeProjectFilter() {
+  if (!db.projects?.length || (projectFilter > 0 && !db.projects.some((p) => p.id === +projectFilter))) projectFilter = "";
 }
 
 function draw() {
+  normalizeProjectFilter();
   if (view === "wechat" && !db.wechat) view = "home";
   if (view === "admin" && !db.user.admin) view = "home";
-  const savedCount = db.items.filter((i) => i.activity.save).length;
+  const savedCount = !personalMode && db.modules.favorites ? db.items.filter((i) => i.activity.save).length : 0;
   const navTab = (k) =>
     `<button type="button" class="nav-tab ${view === k ? "active" : ""}" data-nav="${k}" data-act="go:${k}" ${view === k ? 'aria-current="page"' : ""}><span>${routes[k]}</span>${k === "saved" && savedCount ? `<em>${savedCount}</em>` : ""}</button>`;
   const drawerTab = (k) =>
     `<button type="button" class="drawer-nav ${view === k ? "active" : ""}" data-nav="${k}" data-act="go:${k}">${icon(k)}<span>${routes[k]}</span>${k === "saved" ? `<em>${savedCount}</em>` : ""}</button>`;
 
-  const primaryTabs = ["home", "library", "group"];
-  if (db.wechat) primaryTabs.splice(2, 0, "wechat");
-  if (db.modules.favorites) primaryTabs.push("saved");
-  primaryTabs.push("shared");
-  if (db.modules.weekly) primaryTabs.push("week");
-
-  const secondaryTabs = ["prefs", "log"];
+  const primaryTabs = personalMode ? ["home", "library", "insights"] : ["home", "library", "group"];
+  if (!personalMode) {
+    if (db.wechat) primaryTabs.splice(2, 0, "wechat");
+    if (db.modules.favorites) primaryTabs.push("saved");
+    primaryTabs.push("shared");
+    if (db.modules.weekly) primaryTabs.push("week");
+  }
+  const secondaryTabs = ["log"];
   if (db.user.admin) secondaryTabs.push("admin");
+  const otherPages = [...(db.modules.weekly ? ["week"] : []), ...secondaryTabs,
+    ...(db.wechat ? ["wechat"] : []), "ablesci"];
+  const moreItems = personalMode ? otherPages.map(drawerTab).join("") + `<div class="brief-options">
+    ${db.modules.ris ? btn("ris", "导入 RIS", "upload", "drawer-nav") : ""}
+    <button type="button" class="drawer-nav" data-act="cycleFontSize" title="切换阅读字号">
+      <span class="aa" aria-hidden="true">Aa</span>阅读字号<em>${esc(fontSizeLabel())}</em>
+    </button>
+  </div>` : "";
 
-  root.innerHTML = `<div class="shell">
+  root.innerHTML = `<div class="shell${personalMode ? " personal" : ""}">
   <header class="masthead">
     <div class="masthead-inner">
       <div class="masthead-top">
@@ -308,7 +458,7 @@ function draw() {
           <button type="button" class="icon-btn mobile-only" data-act="menu" aria-label="打开导航" aria-expanded="false" aria-controls="mobile-nav">${icon("menu")}</button>
           <button type="button" class="brand-btn" data-act="go:home" aria-label="研讯早报首页">
             <img class="brand-seal" alt="" src="/assets/mark.svg" width="36" height="36">
-            <span class="brand-text"><strong class="brand-name">研讯 · 科研早报</strong><small class="brand-sub">THE DAILY IN RESEARCH</small></span>
+            <span class="brand-text"><strong class="brand-name">研讯 · ${personalMode ? "个人版" : "科研早报"}</strong><small class="brand-sub">THE DAILY IN RESEARCH</small></span>
           </button>
         </div>
         <div class="masthead-right">
@@ -318,6 +468,7 @@ function draw() {
             <kbd class="desk-only" title="按 Ctrl K 或 / 快速检索">Ctrl K</kbd>
           </div>
           <div class="utility-actions">
+            ${personalMode ? "" : `
             <button type="button" class="tool-pill" data-act="cycleFontSize" title="切换阅读字号">
               <span class="aa" aria-hidden="true">Aa</span>
               <span class="desk-only">${esc(fontSizeLabel())}</span>
@@ -325,24 +476,28 @@ function draw() {
             <button type="button" class="tool-pill" data-act="shareBrief" title="分享本期早报">
               ${icon("upload")}
               <span class="desk-only">分享</span>
-            </button>
+            </button>`}
             ${db.modules.manual ? btn("submit", "收录", "plus", "btn primary compact-btn") : ""}
+            ${personalMode ? "" : `
             <button type="button" class="member-btn" data-act="account" title="${esc(db.user.name)} · 账号设置">
               <span class="member-initial">${esc(db.user.name.slice(0, 1))}</span>
               <span class="member-label desk-only">${esc(db.user.name)}${db.demo ? " · 切换" : ""}</span>
-            </button>
+            </button>`}
           </div>
         </div>
       </div>
       <nav class="masthead-nav desk-only" aria-label="主导航">
         <div class="nav-group">${primaryTabs.map(navTab).join("")}</div>
-        <div class="nav-group nav-secondary">${secondaryTabs.map(navTab).join("")}</div>
+        <div class="nav-group nav-secondary">${navTab("prefs")}${personalMode ? briefTools("more", "更多", moreItems) : secondaryTabs.map(navTab).join("")}</div>
       </nav>
     </div>
   </header>
 
   <aside id="mobile-nav" class="side drawer" aria-label="导航目录">
     <div class="drawer-head">${brand}${btn("closemenu", "关闭导航", "cross", "icon-btn only")}</div>
+    ${personalMode ? `<div class="drawer-section">
+      ${primaryTabs.map(drawerTab).join("")}${drawerTab("prefs")}
+    </div><div class="drawer-section"><div class="drawer-label">更多</div>${moreItems}</div>` : `
     <div class="drawer-section">
       <div class="drawer-label">阅读室</div>
       ${primaryTabs
@@ -367,21 +522,423 @@ function draw() {
         </span>
         ${icon("more")}
       </button>
-    </div>
+    </div>`}
   </aside>
 
   <main id="page" class="page"></main>
 </div>`;
   page();
+  followRefresh();
 }
 
 function heading(title, desc, tools = "", kicker = "") {
   return `<header class="page-head"><div class="page-head-main">${kicker ? `<div class="page-kicker">${esc(kicker)}</div>` : ""}<h1>${esc(title)}</h1>${desc ? `<p class="page-desc">${esc(desc)}</p>` : ""}</div>${tools ? `<div class="page-head-tools">${tools}</div>` : ""}</header>`;
 }
 
+function refreshButton(primary = false) {
+  if (db.refreshing) return `<button type="button" class="btn ghost" disabled aria-live="polite">${icon("sync")}正在同步…</button>`;
+  return btn("refresh", primary ? "同步公开来源" : "同步", "sync", primary ? "btn primary" : "btn ghost compact-btn");
+}
+
+function welcome() {
+  const terms = trackedKeywords();
+  const errors = db.health.filter((h) => db.modules[h.code] && h.error).length;
+  const message = db.refreshing
+    ? "同步完成后会自动显示结果。你也可以先导入已有文献。"
+    : errors
+      ? `${errors} 个来源同步失败。可在信息源中查看原因，或先导入本地题录。`
+      : "从公开来源获取新论文，或导入已有题录。研讯会按关注词和阅读反馈筛选晨报，收藏、想读和已读会汇入周报。";
+  return `<section class="welcome" aria-labelledby="welcomeTitle">
+    <header class="between wrap"><span class="page-kicker">我的晨报</span><time class="mono-date">${formatToday()}</time></header>
+    <div class="welcome-main">
+      <div class="welcome-copy">
+        <h1 id="welcomeTitle">${db.refreshing ? "正在更新文献库" : "开始追踪研究进展"}</h1>
+        <p role="status">${message}</p>
+        <div class="row wrap">
+          ${refreshButton(true)}
+          ${db.modules.ris ? btn("ris", "导入 RIS", "upload", "btn ghost") : ""}
+          ${errors || db.refreshing ? btn("go:admin", "查看同步状态", "arrow", "text-link") : ""}
+        </div>
+      </div>
+      <img class="welcome-art" src="/assets/lattice.svg" alt="">
+    </div>
+    <footer class="between wrap">
+      <div>
+        <h2>我的关注词</h2>
+        <p>${terms.length ? esc(terms.slice(0, 5).join("  /  ")) + (terms.length > 5 ? ` 等 ${terms.length} 个` : "") : "暂未限定关键词，可从研究方向预设开始。"}</p>
+      </div>
+      ${btn("go:prefs", "调整订阅", "prefs", "btn ghost")}
+    </footer>
+  </section>`;
+}
+
+function inProject(o) {
+  return projectFilter === "" || (isPaper(o) && o.projectId === +projectFilter);
+}
+
+function projectName(id) {
+  return db.projects.find((p) => p.id === id)?.name || "未分组";
+}
+
+function projectOptions(selected) {
+  return [...db.projects, { id: 0, name: "未分组" }].map(({ id, name }) =>
+    `<option value="${id}" ${String(id) === selected ? "selected" : ""}>${esc(name)}</option>`).join("");
+}
+
+function projectPicker() {
+  if (!personalMode || !db.projects?.length) return "";
+  return `<select id="projectFilter" class="inline-select" aria-label="按科研项目筛选">
+    <option value="">全部项目</option>${projectOptions(projectFilter)}
+  </select>`;
+}
+
+function inReadingTab(o, action) {
+  if (action === "all") return !o.blocked && !o.archivedFeed;
+  return !!o.activity[action] && (action === "save" || isPaper(o));
+}
+
+function readingTabs(items) {
+  return `<div class="subnav-bar reading-tabs" role="group" aria-label="按阅读状态筛选">${Object.entries({ all: "全部", ...markLabels })
+    .filter(([action]) => action !== "save" || db.modules.favorites)
+    .map(([action, label]) => `<button type="button" class="subtab ${readingTab === action ? "active" : ""}" data-act="readingTab:${action}" aria-pressed="${readingTab === action}">${label} <span class="mono-num">${items.filter((o) => inReadingTab(o, action)).length}</span></button>`)
+    .join("")}</div>`;
+}
+
+// The report contains local document IDs only. Rebuild drill-downs against the latest dashboard.
+const insights = { days: 28, metric: "read", data: null, pending: null, rows: [], list: null, expanded: new Set() };
+const impactMetrics = {
+  saved: "收藏", wanted: "想读", read: "已读", rated: "已评价",
+  high: "高星 · 4–5 星", low: "低星 · 1–2 星", dismissed: "不感兴趣", untouched: "无反馈",
+};
+
+function invalidateInsights() {
+  insights.pending = insights.data = null;
+}
+
+async function loadInsights() {
+  const project = projectFilter === "" ? "" : "project=" + encodeURIComponent(projectFilter);
+  const task = Promise.all([
+    insights.data || api(`reading/insights?days=${insights.days}${project ? "&" + project : ""}`),
+    insights.expanded.has("insightWeights")
+      ? api("reading/weights" + (project ? "?" + project : "")).catch((err) => ({ error: err.message }))
+      : null,
+  ]);
+  insights.pending = task;
+  try {
+    const [report, weights] = await task;
+    if (task !== insights.pending || view !== "insights" || !$("#page")) return;
+    insights.data = { ...report, weights };
+    const summary = document.activeElement?.closest(".insight-fold > summary")?.parentElement.id;
+    page();
+    if (summary) $(`#${summary} > summary`)?.focus({ preventScroll: true });
+  } catch (err) {
+    const status = $("#insightStatus");
+    if (task === insights.pending && status) {
+      status.innerHTML = empty("暂时无法读取科研洞察。" + err.message, btn("insightRefresh", "重试", "sync", "btn ghost"));
+    }
+  } finally {
+    if (task === insights.pending) insights.pending = null;
+  }
+}
+
+function insightChoices(action, choices, selected, label) {
+  return `<div class="topic-tabs" role="group" aria-label="${label}">${Object.entries(choices)
+    .map(([key, text]) => `<button type="button" class="topic-tab ${key === String(selected) ? "active" : ""}" data-act="${action}:${key}" aria-pressed="${key === String(selected)}">${esc(text)}</button>`)
+    .join("")}</div>`;
+}
+
+function insightFold(id, title, note, body) {
+  return `<details class="insight-fold" id="${id}" ${insights.expanded.has(id) ? "open" : ""}>
+    <summary>${title}<span class="fine">${esc(note)}</span></summary>${body}
+  </details>`;
+}
+
+function rememberInsightFold(section) {
+  if (section.open) insights.expanded.add(section.id);
+  else insights.expanded.delete(section.id);
+}
+
+// Compute 84-day weights only on demand.
+document.addEventListener("toggle", ({ target }) => {
+  if (!target.isConnected || !target.matches(".insight-fold")) return;
+  rememberInsightFold(target);
+  if (target.id === "insightWeights" && target.open && !insights.data?.weights && !insights.pending) loadInsights();
+}, true);
+
+function insightsPage() {
+  // The browser may still have a pending toggle event when a user drills down immediately.
+  $$(".insight-fold").forEach(rememberInsightFold);
+  const { data, days, list } = insights;
+  const weighting = list?.kind === "weights";
+  const periods = weighting ? "" : insightChoices("insightDays", { 7: "近 7 天", 28: "近 28 天", 84: "近 84 天" }, days, "统计时段");
+  const desc = weighting ? "近 84 天 · 仅在本机计算" : data ? `${data.start} 至 ${data.end} · 仅在本机统计` : "仅在本机统计";
+  const tools = projectPicker() + `<div class="row wrap insight-period">${periods}${btn("insightRefresh", "刷新", "sync", "btn ghost compact-btn")}</div>`;
+  const head = heading(routes.insights, desc, tools);
+  if (!data) return head + '<div id="insightStatus" role="status" class="fine">正在汇总本机阅读记录…</div>';
+  insights.rows = [];
+  const profile = profileCharts(data);
+  const impact = impactCharts(data.impact);
+  const weights = data.weights;
+  const enabled = weights?.enabled ?? db.modules.adaptive;
+  const adjustments = weights?.error ? empty("暂时无法读取分值。" + weights.error, btn("insightRefresh", "重试", "sync", "btn ghost"))
+    : weights ? weightCharts(weights) : '<p role="status" class="fine">正在计算推荐分值…</p>';
+  const overview = profile.total || impact.total
+    ? `<div class="insight-grid">${profile.summary}${impact.summary}</div>`
+    : empty("这段时间还没有可统计的论文。可切换时段，或在文献库标记感兴趣的论文。", btn("go:library", "浏览文献库", "library", "btn ghost"));
+  const charts = overview + profile.more + impact.more +
+    insightFold("insightWeights", "自动调权", "固定近 84 天 · " + (enabled ? "已开启" : "已暂停"), adjustments);
+  return head + `<section class="insights">${list ? insightPapers(list) : charts}</section>`;
+}
+
+// Titles identify a group even when feedback changes its order or removes it.
+function insightTarget(title, sets, kind = "profile") {
+  const index = insights.rows.push({ title, sets, kind }) - 1;
+  return `data-act="insightList:${index}"`;
+}
+
+function insightBar(name, n, total, value, target, tone = "") {
+  const width = total ? n / total * 100 : 0;
+  const element = target ? "button" : "div";
+  return `<${element} class="insight-bar ${tone}" ${target ? 'type="button" ' + target : ""}>
+    <span class="insight-name" title="${esc(name)}">${esc(name)}</span>
+    <span class="insight-track" aria-hidden="true"><span style="width:${width}%"></span></span>
+    <span class="insight-value">${value}</span>
+  </${element}>`;
+}
+
+function insightBlock(title, note, rows, fallback) {
+  return `<section class="insight-block">
+    <div class="between wrap"><h2>${esc(title)}</h2><span class="fine">${esc(note)}</span></div>
+    ${rows ? `<div class="insight-bars">${rows}</div>` : `<p class="fine insight-none">${esc(fallback)}</p>`}
+  </section>`;
+}
+
+function profileCharts({ profile, previousStart, previousEnd, zotero }) {
+  const all = [...profile.positive, ...profile.neutral, ...profile.negative];
+  const labels = [["正向", profile.positive, ""], ["中性", profile.neutral, "muted"], ["负向", profile.negative, "negative"]];
+  const stats = labels.map(([name, ids, tone]) =>
+    `<button type="button" class="insight-stat ${tone}" ${insightTarget(name, [["本期", ids]])} ${ids.length ? "" : "disabled"}>
+      ${name} <strong>${ids.length}</strong>
+    </button>`,
+  ).join("");
+  const chart = (key, title, hint, fallback) => {
+    const group = profile[key];
+    const max = Math.max(0, ...group.map((row) => row.ids.length));
+    const rows = group.map(({ name, ids, previousIds }) => {
+      const delta = ids.length - previousIds.length;
+      const value = `${ids.length} 篇 <small>${delta > 0 ? "+" : ""}${delta || "持平"}</small>`;
+      const target = insightTarget(title + " · " + name, [["本期", ids], ["上期", previousIds]]);
+      return insightBar(name, ids.length, max, value, target, key === "avoided" ? "negative" : "");
+    }).join("");
+    return insightBlock(title, hint, rows, fallback);
+  };
+  const max = Math.max(0, ...zotero.map((t) => t.count));
+  const terms = zotero.map(({ name, count }) => insightBar(name, count, max, count + " 篇", "", "muted")).join("");
+  const negativeTopics = profile.avoided.length ? chart("avoided", "减少推荐的主题", "负向反馈") : "";
+  const topics = profile.topics.length || !negativeTopics
+    ? chart("topics", "关注主题", "篇数 · 较上期", "本期暂无可提取的正向主题。") : negativeTopics;
+  const summary = `<section class="insight-overview">
+    <div class="between wrap"><h2>兴趣画像</h2>
+      ${all.length ? `<button type="button" class="text-link" ${insightTarget("全部标记", [["本期", all]])}>标记 ${all.length} 篇${icon("arrow")}</button>` : ""}
+    </div>
+    ${all.length ? `<div class="insight-stats">${stats}</div>` + topics
+      : '<p class="fine insight-none">本期还没有标记。收藏、想读、已读和评价会更新画像。</p>'}
+  </section>`;
+  const extra = [
+    profile.rising.length && (profile.previousPositive
+      ? chart("rising", "上升主题", "至少 2 篇且较上期增加")
+      : chart("rising", "本期重复关注", "上期无正向反馈")),
+    profile.topics.length && negativeTopics,
+    profile.authors.length && chart("authors", "关注作者", "正向反馈"),
+    profile.journals.length && chart("journals", "关注期刊", "正向反馈"),
+    terms && insightBlock("Zotero 学习快照", "各项目共用 · 不随时段变化", terms),
+  ].filter(Boolean).join("");
+  const more = all.length || terms ? insightFold("insightProfile", "兴趣明细", "主题变化、作者与期刊", `
+    ${extra ? `<div class="insight-grid">${extra}</div>` : ""}
+    <div class="insight-info">
+      <p>与上期（${esc(previousStart)} 至 ${esc(previousEnd)}）的篇数比较。一篇可包含多个主题，点击统计行可回看论文。</p>
+      <p>按不感兴趣、星级、已读、想读、收藏的优先顺序，每篇只取首项现有标记的时间。4–5 星、未评价的已读、想读和收藏为正向，3 星为中性，1–2 星和不感兴趣为负向。</p>
+      <p>画像覆盖所选时段的全部有效标记。基础阅读反馈和语义推荐按项目分别参考最近标记的至多 100 篇论文。</p>
+    </div>`) : "";
+  return { total: all.length, summary, more };
+}
+
+function impactCharts({ overall, weeks, sources, issues, repeats }) {
+  const total = overall.all.length;
+  if (!total) return { total, more: "", summary: `<section class="insight-overview">
+    <h2>推荐效果</h2><p class="fine insight-none">本期晨报中没有可统计的论文。可切换时段查看。</p>
+    ${btn("go:log", "往期存档", "log", "text-link")}</section>` };
+  const { metric } = insights;
+  const bar = (row, key, name, title) => {
+    const count = row[key].length, n = row.all.length;
+    const rate = n ? (count * 100 / n).toFixed(1).replace(/\.0$/, "") + "%" : "—";
+    const value = `${n ? count + "/" + n : "无样本"} <small>${rate}</small>`;
+    const target = n ? insightTarget(title, [[impactMetrics[key], row[key]], ["全部", row.all]], "impact") : "";
+    return insightBar(name, count, n, value, target, ["dismissed", "low"].includes(key) ? "negative" : key === "untouched" ? "muted" : "");
+  };
+  const options = Object.entries(impactMetrics).map(([k, name]) =>
+    `<option value="${k}" ${metric === k ? "selected" : ""}>${name}</option>`,
+  ).join("");
+  const metrics = Object.entries(impactMetrics).map(([key, name]) => bar(overall, key, name, "全部推荐 · " + name)).join("");
+  const timeRows = weeks.map((week) => bar(week, metric, week.start.slice(5) + " 至 " + week.end.slice(5), week.start + " 至 " + week.end)).join("");
+  const sourceRows = sources.map((row) => bar(row, metric, row.name, "来源 · " + row.name)).join("");
+  const summary = `<section class="insight-overview">
+    <div class="between wrap">
+      <h2>推荐效果</h2>
+      <button type="button" class="text-link" ${insightTarget("全部推荐", [["全部", overall.all]], "impact")}>推荐 ${total} 篇${icon("arrow")}</button>
+    </div>
+    <p class="fine insight-note">${issues} 期晨报 · 仅统计推荐后的标记，各项可重叠。</p>
+    <div class="insight-metrics">${metrics}</div>
+  </section>`;
+  const more = insightFold("insightImpact", "推荐效果对比", "按周和来源", `
+    <div class="between wrap insight-compare">
+      <label>指标　<select id="insightMetric" class="inline-select">${options}</select></label>
+      <span class="fine">本期去除 ${repeats} 次重复推荐</span>
+    </div>
+    <div class="insight-grid">
+      ${insightBlock("按周", "最近一周在前", timeRows, "暂无分周数据")}
+      ${insightBlock("按来源", "按入选篇数排序", sourceRows, "暂无来源数据")}
+    </div>
+    <div class="insight-info">
+      <p>比例为仍保留对应标记的论文数除以本组推荐论文数。想读转为已读后，想读数会减少。未记录打开次数，无反馈也可能已经阅读。</p>
+      <p>每篇从本期首次入选晨报时开始统计，按实际生成日归入对应的 7 天。来源优先使用当期的期刊名，缺失时取来源名。</p>
+    </div>`);
+  return { total, summary, more };
+}
+
+function weightCharts(data) {
+  const { enabled, topics, sources, topicSamples, sourceSamples } = data;
+  const changed = [...topics, ...sources].some((row) => row.bonus);
+  const state = !enabled ? "以下分值仅供预览" : changed ? "方向和来源合计最多加减 2 分" : "目前还没有影响排序的分值";
+  const drawGroup = (title, rows, max, samples) => {
+    const bars = rows.map((row) => {
+      const { name, bonus, ids, positive, negative, recommended } = row;
+      const project = db.projects?.length && projectFilter === "" ? projectName(row.projectId) + " · " : "";
+      const target = insightTarget(title + " · " + project + name, [["有效反馈", ids]], "weights");
+      const value = bonus ? (bonus > 0 ? "+" : "") + bonus.toFixed(1) : "持平";
+      const caption = (recommended == null ? "" : `推荐 ${recommended} 篇 · `) + `正向 ${positive} · 负向 ${negative}`;
+      return `<button type="button" class="insight-bar weight-bar ${bonus < 0 ? "negative" : !bonus ? "muted" : ""}" ${target}>
+        <span class="insight-name">${esc(name)}<small>${esc(project + caption)}</small></span>
+        <span class="weight-axis" aria-hidden="true"><span style="width:${Math.abs(bonus) / max * 50}%"></span></span>
+        <strong class="insight-value">${value}</strong>
+      </button>`;
+    }).join("");
+    const hint = title === "研究方向"
+      ? "同一题名主题积累 3 篇有效反馈后显示分值。收藏、想读或读完后评价都能帮助识别方向。"
+      : "同一期刊或来源至少有 3 篇论文在晨报推荐后收到有效反馈，才会显示分值。";
+    return insightBlock(title, `共 ${samples} 篇有效反馈`, bars, hint);
+  };
+  return `<div class="between wrap insight-compare">
+      <p class="sub">${state}。${db.projects?.length ? "各项目独立计分，开关对所有项目生效。" : ""}</p>
+      ${btn("insightToggle", enabled ? "暂停调权" : "启用调权", "", enabled ? "btn ghost" : "btn primary")}
+    </div>
+    <div class="insight-grid">
+      ${drawGroup("研究方向", topics, 2, topicSamples)}
+      ${drawGroup("期刊与来源", sources, 1, sourceSamples)}
+    </div>
+    <div class="insight-info">
+      <p>方向取自题名，包含手动收录的论文。来源只统计区间内首次推荐时及之后留下的反馈。点击条目可查看样本。</p>
+      <p>每组至少 3 篇有效论文，跳过候选本身、3 星和无反馈。近 28 天按原权重，之前 56 天减半。方向取最强正负匹配各一项，来源最多加减 1 分。</p>
+      <p>暂停调权保留阅读反馈与 Zotero 学习。订阅、排除词和已读限制仍优先，已生成的晨报保持原样。</p>
+    </div>`;
+}
+
+function insightPapers(list) {
+  const { data, rows } = insights;
+  const row = rows.find((group) => group.title === list.title && group.kind === list.kind);
+  const sets = row?.sets || [];
+  const ids = sets[list.choice]?.[1] || [];
+  const choices = sets.map(([name, docs]) => name + " " + docs.length);
+  const range = list.kind === "weights" ? "近 84 天" : list.kind === "profile" && list.choice === 1
+    ? data.previousStart + " 至 " + data.previousEnd : data.start + " 至 " + data.end;
+  const items = new Map(db.items.map((o) => [o.id, o]));
+  const papers = list.kind === "impact" ? new Map(data.impact.papers.map((p) => [p.id, p])) : null;
+  const docs = ids.map((id) => items.get(id)).filter(Boolean);
+  const body = docs.slice(0, limit).map((o) => {
+    const p = papers?.get(o.id);
+    if (!p) return entry(o);
+    const issue = p.period === p.generated ? "" : "（" + p.period + " 期）";
+    return entry({ ...o, actions: ["首次推荐 " + p.generated + issue, p.source] });
+  }).join("");
+  return `<section class="insight-list">
+    ${btn("insightBack", "返回科研洞察", "", "text-link")}
+    <h2 tabindex="-1">${esc(list.title)}</h2>
+    <div class="between wrap">
+      ${choices.length > 1 ? insightChoices("insightSet", choices, list.choice, "论文范围") : ""}
+      <span class="fine">${esc(range)} · ${docs.length} 篇</span>
+    </div>
+    ${body ? `<div class="entry-stream">${body}</div>` : empty(list.kind === "weights" && data.weights?.error ? "读取失败，请刷新后重试" : "当前范围没有可显示的论文")}
+    ${docs.length > limit ? `<div class="load-more">${btn("more", "继续展开 · 还有 " + (docs.length - limit) + " 篇", "", "btn ghost")}</div>` : ""}
+  </section>`;
+}
+
+async function insightAction(action, id, button) {
+  if (action === "insightToggle") {
+    const weights = insights.data.weights;
+    const enabled = !weights.enabled;
+    button.disabled = true;
+    try {
+      await api("reading/weights", { enabled });
+      weights.enabled = enabled;
+      try {
+        await reload();
+        await insights.pending;
+        $('[data-act="insightToggle"]')?.focus();
+      } catch (err) {
+        page();
+        throw Error("设置已保存，请刷新后核对推荐结果。" + err.message);
+      }
+      toast(enabled ? "已启用自动调权" : "已暂停自动调权，保留原有阅读反馈");
+    } finally {
+      button.disabled = false;
+    }
+    return;
+  }
+  if (action === "insightRefresh") invalidateInsights();
+  if (action === "insightDays") {
+    if (insights.days === +id) return;
+    insights.days = +id;
+    insights.list = null;
+    invalidateInsights();
+  }
+  if (action === "insightList") {
+    const row = insights.rows[id];
+    insights.list = { title: row.title, kind: row.kind, choice: 0, scroll: window.scrollY };
+    limit = 15;
+    page();
+    window.scrollTo({ top: 0, behavior: "instant" });
+    $(".insight-list h2").focus({ preventScroll: true });
+    return;
+  }
+  if (action === "insightBack") {
+    const { title, kind, scroll } = insights.list;
+    insights.list = null;
+    page();
+    const index = insights.rows.findIndex((row) => row.title === title && row.kind === kind);
+    window.scrollTo({ top: scroll, behavior: "instant" });
+    $(`[data-act="insightList:${index}"]`)?.focus({ preventScroll: true });
+    return;
+  }
+  if (action === "insightSet") {
+    insights.list.choice = +id;
+    limit = 15;
+  }
+  page();
+  $(`[data-act="${button.dataset.act}"]`)?.focus({ preventScroll: true });
+}
+
 function page() {
   syncNav();
   const el = $("#page");
+  if (personalMode && view === "insights") {
+    el.innerHTML = insightsPage();
+    if (!insights.data && !insights.pending) loadInsights();
+    return;
+  }
+  if (personalMode && view === "ablesci") {
+    el.innerHTML = ablesciPage();
+    return;
+  }
   if (view === "wechat" && db.wechat) {
     el.innerHTML = wechatPage();
     return;
@@ -415,7 +972,7 @@ function page() {
     const reports = (team ? db.groupEditions : db.editions) || [];
     el.innerHTML =
       heading(
-        "往期与投递",
+        routes.log,
         team ? "课题组各期的公开推荐与分享。" : "按生成时间保存，修改订阅后仍可查看原来的选文。",
         scopeSwitch(),
         "ARCHIVE",
@@ -436,7 +993,7 @@ function page() {
             .join("") || empty(db.jobs ? "还没有到达首期生成时间" : "调度尚未启动")
         }
       </section>` +
-      (team && !db.user.admin
+      (personalMode || (team && !db.user.admin)
         ? ""
         : `<div class="reader ledger-list"><h2>投递记录</h2><p class="sub">网页存档不会发给企微。平台接收不代表终端已读。</p>${
             rows
@@ -449,8 +1006,15 @@ function page() {
     return;
   }
 
+  if (personalMode && view === "home" && !term && !activeEdition && !db.items.length) {
+    el.innerHTML = welcome();
+    return;
+  }
+
   const board = view === "group" && feedMode === "board";
-  const currentIssue = activeEdition || db.today;
+  const library = personalMode && view === "library";
+  const readingList = library && readingTab !== "all";
+  const currentIssue = activeEdition || (personalMode && !db.today?.entries.length ? null : db.today);
   const viewingHistory = Boolean(activeEdition && db.today && activeEdition.period !== db.today.period);
   let a =
     view === "home"
@@ -486,14 +1050,31 @@ function page() {
         .includes(q),
     );
   }
-  if (term || !["saved", "shared"].includes(view)) a = a.filter((x) => !x.blocked && !x.archivedFeed);
+  let statusTabs = "";
+  if (library) {
+    a = a.filter(inProject);
+    statusTabs = readingTabs(a);
+    a = a.filter((x) => inReadingTab(x, readingTab));
+  } else if (term || !["saved", "shared"].includes(view)) {
+    a = a.filter((x) => !x.blocked && !x.archivedFeed);
+  }
   if (term || ["library", "shared", "saved"].includes(view)) {
-    const prop = view === "saved" ? "save" : view === "shared" ? "share" : "";
+    const prop = readingList ? readingTab : view === "saved" ? "save" : view === "shared" ? "share" : "";
     a = [...a].sort((x, y) => (y.activity[prop] || y.date).localeCompare(x.activity[prop] || x.date));
   }
 
   const isHome = view === "home" && !term,
     group = view === "group" && !term;
+  // Respect today's live choices without modifying the stored edition or past issues.
+  const todayView = isHome && personalMode && !activeEdition;
+  const visibleToday = (row) => !todayView || !get(row.id)?.activity.dismiss;
+  if (todayView) a = a.filter(visibleToday);
+
+  const list = a.filter(
+    (x) =>
+      (topic === "all" || x.topic === topic) &&
+      (board || feedMode === "all" || (feedMode === "clue") === (x.type === "clue")),
+  );
 
   const tools = term
     ? btn("clearsearch", "清除检索", "cross", "btn ghost")
@@ -504,7 +1085,7 @@ function page() {
         : "";
 
   let head = heading(
-    term ? `检索：“${term}”` : routes[view],
+    term ? `检索“${term}”` : routes[view],
     term
       ? `共找到 ${a.length} 条可见内容`
       : isHome
@@ -512,11 +1093,11 @@ function page() {
         : group
           ? "由课题组独立设置，仅显示公共来源。"
           : view === "library"
-            ? `共 ${a.length} 条记录，包含个人收录与课题组公开内容。`
+            ? personalMode ? "" : `共 ${a.length} 条记录，包含个人收录与课题组公开内容。`
             : view === "saved"
               ? "仅本人可见的个人阅读清单。"
               : "你向课题组公开分享过的文献与资讯。",
-    tools,
+    (library ? projectPicker() : "") + (library && !term ? refreshButton() : tools) + readingCheckButton(list.length),
     term ? "SEARCH INDEX" : "",
   );
   if (isHome) {
@@ -530,11 +1111,15 @@ function page() {
     const columns = groupIntoColumns(
       a.filter((x) => topic === "all" || x.topic === topic),
     );
-    const enrichNote = db.enriching && !viewingHistory ? " · 正在后台智能精筛与解读…" : "";
+    const enrichNote = db.enriching && !viewingHistory ? (personalMode ? " · 正在更新文献资料…" : " · 正在后台智能精筛与解读…") : "";
     const curateBtn =
-      !viewingHistory && db.llm?.configured ? btn("runCuration", "智能重筛", "star", "btn ghost compact-btn") : "";
+      !viewingHistory && db.llm?.configured && (!personalMode || db.rules.smart_curate)
+        ? btn("runCuration", "智能重筛", "star", "btn ghost compact-btn")
+        : "";
     const posterBtn =
       !viewingHistory && a.length ? btn("savePoster:mine", "保存长图", "down", "btn ghost compact-btn") : "";
+    const issueTools = readingCheckButton(list.length) + curateBtn + posterBtn +
+      (personalMode && !viewingHistory && list.length ? btn("zoomCover:cover", "查看封面", "paper", "btn ghost") : "");
     const fourteen = recentFourteenDays(todayIso);
     const datePopover = dateMenuOpen
       ? `<div class="date-menu" id="dateMenu" role="dialog" aria-label="选择最近两周早报">
@@ -564,8 +1149,9 @@ function page() {
 
     head = `<section class="edition-head" aria-labelledby="editionTitle">
       <div class="edition-id">
-        <p class="edition-kicker">第 ${issueNum} 期 · 晨间版${enrichNote}</p>
-        <h1 id="editionTitle">研讯早报</h1>
+        ${personalMode ? "" : `<p class="edition-kicker">第 ${issueNum} 期 · 晨间版${enrichNote}</p>`}
+        <h1 id="editionTitle">${personalMode ? issue ? "第 " + issueNum + " 期晨报" : "订阅预览" : "研讯早报"}</h1>
+        ${personalMode ? `<span class="edition-meta">${a.length} 条${issue?.created ? " · " + esc(issue.created.slice(11, 16)) + " 更新" : ""}${enrichNote}</span>` : ""}
       </div>
       <div class="edition-side">
         <div class="edition-controls">
@@ -576,39 +1162,36 @@ function page() {
             </button>
             ${datePopover}
           </div>
-          ${curateBtn}
-          ${posterBtn}
+          ${personalMode && !viewingHistory ? refreshButton() : ""}
+          ${personalMode && issueTools ? briefTools("issue", "本期工具", issueTools) : issueTools}
         </div>
-        <p class="edition-meta">${columns.length} 个栏目 · ${a.length} 条${issue?.created ? " · " + esc(issue.created.slice(11, 16)) + " 更新" : ""}</p>
+        ${personalMode ? "" : `<p class="edition-meta">${columns.length} 个栏目 · ${a.length} 条${issue?.created ? " · " + esc(issue.created.slice(11, 16)) + " 更新" : ""}</p>`}
       </div>
     </section>`;
     if (issue?.problems?.length)
-      head += `<p class="issue-warning">本期有 ${issue.problems.length} 个相关来源未同步成功，已保留可用内容。</p>`;
+      head += `<p class="issue-warning">本期有 ${issue.problems.length} 个相关来源未同步成功，已保留可用内容。${personalMode && db.user.admin ? btn("go:admin", "查看来源", "arrow", "text-link") : ""}</p>`;
   }
 
+  head += statusTabs;
   if (group) {
     head += `<div class="subnav-bar">${btn("board:all", "群内推荐", "", "subtab " + (!board ? "active" : ""))}${btn("board:board", "成员分享", "", "subtab " + (board ? "active" : ""))}</div>`;
   }
-
-  const list = a.filter(
-    (x) =>
-      (topic === "all" || x.topic === topic) &&
-      (board || feedMode === "all" || (feedMode === "clue") === (x.type === "clue")),
-  );
 
   const aiBanner =
     topic === "ai"
       ? `<div class="ext-banner"><span class="ext-banner-label">专栏延伸</span>${ext("https://www.bilibili.com/toy/AI-Daily/index.html", "阿梨 AI 早晚报 · 图文和视频")}</div>`
       : "";
 
+  const multiTopic = !library || topic !== "all" || new Set(a.map((x) => x.topic)).size > 1;
+  const hasClues = !library || feedMode !== "all" || a.some((x) => x.type === "clue");
   const tabs = `<div class="filter-bar">
-    <div class="topic-tabs" role="group" aria-label="按主题筛选">${["all", ...topicList()]
+    ${multiTopic ? `<div class="topic-tabs" role="group" aria-label="按主题筛选">${["all", ...topicList()]
       .map(
         (t) =>
           `<button type="button" class="topic-tab ${t === topic ? "active" : ""}" data-act="topic:${t}" aria-pressed="${t === topic}">${titles[t] || "全部"}</button>`,
       )
-      .join("")}</div>
-    <div class="filter-meta">${
+      .join("")}</div>` : ""}
+    ${hasClues ? `<div class="filter-meta">${
       view === "library"
         ? `<select id="filter" class="inline-select" aria-label="内容类型">${[
             "所有类型",
@@ -620,22 +1203,24 @@ function page() {
                 `<option value="${["all", "regular", "clue"][i]}" ${["all", "regular", "clue"][i] === feedMode ? "selected" : ""}>${v}</option>`,
             )
             .join("")}</select>`
-        : `<span class="sort-note">${term ? "按日期排序" : isHome || (group && !board) ? "按匹配度排序" : "按时间排序"}</span>`
-    }</div>
+        : `<span class="sort-note">${readingList ? "按标记时间倒序" : term ? "按日期排序" : isHome || (group && !board) ? "按匹配度排序" : "按时间排序"}</span>`
+    }</div>` : ""}
   </div>`;
 
   if (isHome) {
     const issue = currentIssue;
     const dedupeNote = issue?.dedupeNote || (!viewingHistory ? db.curation?.dedupeNote : "") || "";
     const rejectedNotes =
-      (issue?.rejectedNotes?.length
+      ((issue?.rejectedNotes?.length
         ? issue.rejectedNotes
         : !viewingHistory
           ? db.curation?.rejectedNotes
-          : []) || [];
+          : []) || []).filter(visibleToday);
     const columns = groupIntoColumns(list);
     let globalIdx = 0;
     const orderedList = columns.flatMap((col) => col.items);
+    const compact = personalMode && columns.length === 1 && orderedList.length <= 5 && topic === "all";
+    const tocOpen = $(".personal .magazine-toc details")?.open ?? !matchMedia("(max-width: 860px)").matches;
     const dailyList = (db.editions || []).filter((e) => e.kind === "daily");
     const shownPeriod = issue?.period || (db.time || "").slice(0, 10);
     const curPos = dailyList.findIndex((e) => e.period === shownPeriod);
@@ -657,14 +1242,15 @@ function page() {
           </nav>`
         : "";
     const roamingNotes =
-      (issue?.roamingNotes?.length
+      ((issue?.roamingNotes?.length
         ? issue.roamingNotes
         : !viewingHistory
           ? db.curation?.roamingNotes
-          : []) || [];
+          : []) || []).filter(visibleToday);
     const renderPoolItem = (r, textKey) => {
       const live = r.id ? get(r.id) : null;
-      const href = r.url || live?.url || "";
+      const url = r.url || live?.url || "";
+      const href = canLink(url, live) ? url : "";
       const titleHtml = href
         ? `<a class="pool-link" href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(r.title)}</a>`
         : r.id
@@ -688,12 +1274,17 @@ function page() {
     el.innerHTML =
       `<div class="read-progress" id="readProgress" aria-hidden="true"></div>` +
       head +
-      (orderedList.length ? tldrCard(orderedList, true, dedupeNote) : "") +
+      (personalMode
+        ? dedupeNote ? `<p class="dedupe-note">${esc(dedupeNote)}</p>` : ""
+        : orderedList.length ? tldrCard(orderedList, true, dedupeNote) : "") +
       (orderedList.length
-        ? `<div class="magazine-grid">
-            <aside class="magazine-toc" aria-label="本期目录">
+        ? `<div class="magazine-grid${compact ? " brief-single" : ""}">
+            ${compact ? "" : `<aside class="magazine-toc" aria-label="本期目录">
               <div class="magazine-toc-inner">
-                <p class="magazine-toc-label">本期目录</p>
+                ${personalMode ? `<details ${tocOpen ? "open" : ""}>
+                  <summary class="magazine-toc-label">本期目录 · ${orderedList.length} 条</summary>
+                  ${new Set(a.map((o) => o.topic)).size > 1 || topic !== "all" ? tabs : ""}`
+                  : '<p class="magazine-toc-label">本期目录</p>'}
                 ${columns
                   .map((col, ci) => {
                     const tocRows = col.items
@@ -706,8 +1297,9 @@ function page() {
                   })
                   .join("")}
                 <button type="button" class="text-link magazine-top-btn" data-act="scrollTop">回到顶部</button>
+                ${personalMode ? "</details>" : ""}
               </div>
-            </aside>
+            </aside>`}
             <div class="magazine-col">
               ${columns
                 .map((col, ci) => {
@@ -718,11 +1310,11 @@ function page() {
                     })
                     .join("");
                   return `<section class="brief-section">
-                    <header class="section-head">
+                    ${personalMode && columns.length === 1 ? "" : `<header class="section-head">
                       <span class="section-num">${String(ci + 1).padStart(2, "0")}</span>
                       <h2 class="section-name">${esc(col.label)}</h2>
                       <span class="section-count">${col.items.length} 条</span>
-                    </header>
+                    </header>`}
                     ${arts}
                   </section>`;
                 })
@@ -731,20 +1323,25 @@ function page() {
               ${rejectedBlock}
               ${issueNav}
             </div>
-            ${rail(a, group)}
+            ${personalMode ? "" : rail(a, group)}
           </div>`
+        : personalMode && topic !== "all" && a.length
+          ? empty("当前板块没有可显示的内容。", btn("topic:all", "查看全部板块", "", "btn ghost"))
+        : todayView && db.items.some((o) => o.activity.dismiss)
+          ? empty("暂无可显示的推荐。可在「文献库 → 不感兴趣」中恢复论文。",
+              btn("restoreList", "查看不感兴趣的论文", "arrow", "btn ghost") +
+              btn("go:library", "浏览文献库", "library", "btn primary"))
         : empty(
             issue ? "本期该范围内没有新增条目" : "暂无符合条件的内容",
-            btn("go:prefs", "调整订阅规则", "", "btn ghost"),
+            btn("go:prefs", "调整订阅规则", "", "btn ghost") +
+              (personalMode ? btn("go:library", "浏览文献库", "library", "btn primary") : ""),
           ));
     setupMagazineSpy();
     return;
   }
 
-  const feature = null;
-
   const feed = `<div class="feed-col">
-    ${isHome ? "" : tabs}
+    ${multiTopic || hasClues ? tabs : ""}
     ${aiBanner}
     ${
       list.length
@@ -757,16 +1354,18 @@ function page() {
               : ""
           }`
         : empty(
-            feature
-              ? "以上是今日全部精选"
-              : isHome && db.today
-                ? "本期该范围内没有新增条目"
-                : "暂无符合条件的内容",
+            readingList && !term && topic === "all"
+              ? emptyReading[readingTab]
+              : "暂无符合条件的内容",
             term
-              ? btn("clearsearch", "清除检索词", "", "btn ghost")
-              : btn(
-                  isHome ? "go:prefs" : "go:library",
-                  isHome ? "调整订阅规则" : "浏览全部资讯",
+              ? ""
+              : library && projectFilter !== ""
+                ? btn("showAllProjects", "查看全部项目", "", "btn ghost")
+              : personalMode && view === "library" && !db.items.length
+                ? btn("go:home", "开始追踪", "arrow", "btn primary")
+                : btn(
+                  "go:library",
+                  personalMode ? "浏览文献库" : "浏览全部资讯",
                   "",
                   "btn ghost",
                 ),
@@ -774,13 +1373,7 @@ function page() {
     }
   </div>`;
 
-  const allHomeItems = isHome ? [...(feature ? [feature] : []), ...list] : [];
-  el.innerHTML =
-    head +
-    (isHome ? tabs : "") +
-    (isHome && allHomeItems.length ? tldrCard(allHomeItems) : "") +
-    (feature ? lead(feature) : "") +
-    `<div class="editorial-grid">${feed}${rail(a, group)}</div>`;
+  el.innerHTML = head + (library ? feed : `<div class="editorial-grid">${feed}${rail(a, group)}</div>`);
 }
 
 function renderSummary(text, cls = "entry-summary") {
@@ -832,7 +1425,7 @@ const ZOOM_BADGE = `<span class="zoom-badge" aria-hidden="true"><svg viewBox="0 
 
 function tldrCard(allItems, scrollMode = false, dedupeNote = "") {
   if (!allItems.length) return "";
-  const hero = allItems.find((x) => x.image);
+  const hero = allItems.find((x) => x.image && !isPdfUrl(x.image));
   const actPrefix = scrollMode ? "scrollItem:" : "detail:";
   return `<section class="tldr-card" aria-label="今日要点">
     <div class="tldr-head">
@@ -886,23 +1479,28 @@ function setupMagazineSpy() {
   magSpyCleanup = () => window.removeEventListener("scroll", onScroll);
 }
 
-function magazineArticle(o, idx) {
-  const showOrig = o.headline && o.title && o.headline.trim() !== o.title.trim();
+function summaryButton(o, group = false) {
+  if (personalMode && !db.llm?.configured) return "";
   const canAi =
     (o.excerpt && (o.type !== "paper" || o.evidence === "论文摘要")) || (o.type === "paper" && o.doi);
+  return canAi ? btn("aiSummary:" + o.id + ":" + (group ? 1 : 0), o.generated ? "重新解读" : "AI 解读", "star", "text-link") : "";
+}
+
+function magazineArticle(o, idx) {
+  const showOrig = o.headline && o.title && o.headline.trim() !== o.title.trim();
   return `<article class="mag-article" id="brief-item-${o.id}">
     <div class="mag-meta">
       <span class="mag-num">${String(idx).padStart(2, "0")}</span>
-      ${rubric(o.topic)}
-      <span class="sep">·</span>
+      ${personalMode && o.exploration ? `<span class="marker" title="${esc(o.exploration)}">探索推荐</span>` : ""}
+      ${personalMode && isPaper(o) ? "" : rubric(o.topic) + '<span class="sep">·</span>'}
       <span>${esc(o.journal || o.source)}</span>
       ${o.date ? `<span class="sep">·</span><span class="mono-date">${shortDate(o.date)}</span>` : ""}
-      <span class="mono-code">${esc(o.code)}</span>
+      ${personalMode ? "" : `<span class="mono-code">${esc(o.code)}</span>`}
     </div>
-    <h2 class="mag-title">${esc(o.headline || o.title)}</h2>
+    <h2 class="mag-title">${personalMode ? `<button type="button" title="查看详情" class="titlebtn mag-title-btn" data-act="detail:${o.id}">${esc(o.headline || o.title)}</button>` : esc(o.headline || o.title)}</h2>
     ${showOrig ? `<p class="mag-orig">${esc(o.title)}</p>` : ""}
     ${
-      o.image
+      o.image && !isPdfUrl(o.image)
         ? `<figure class="mag-figure" role="button" tabindex="0" aria-label="放大查看配图" data-act="zoomCover:${o.id}"><img src="${esc(o.image)}" alt="" referrerpolicy="no-referrer" loading="lazy" onerror="this.parentElement.hidden=true">${ZOOM_BADGE}</figure>`
         : ""
     }
@@ -914,13 +1512,14 @@ function magazineArticle(o, idx) {
         ? `<details class="mag-fold"><summary>查看原始摘录</summary><p class="fine">${esc(o.excerpt)}</p></details>`
         : ""
     }
+    ${readingMarker(o)}
     <div class="mag-foot between wrap">
       <div class="row wrap">
-        ${ext(o.url, "阅读原文")}
-        ${canAi ? btn("aiSummary:" + o.id + ":0", o.generated ? "重新解读" : "AI 解读", "star", "text-link") : ""}
-        ${btn("detail:" + o.id, "完整档案", "", "text-link")}
+        ${ext(o.url, "阅读原文", o)}
+        ${summaryButton(o)}
+        ${personalMode ? "" : btn("detail:" + o.id, "完整档案", "", "text-link")}
       </div>
-      <div class="row">${saveButton(o)}${btn("share:" + o.id, "分享到课题组", "shared", "icon-btn only")}</div>
+      <div class="row">${saveButton(o)}${shareButton(o)}</div>
     </div>
   </article>`;
 }
@@ -944,8 +1543,8 @@ function lead(o) {
       ${o.summary || o.excerpt ? renderSummary(o.summary || o.excerpt, "lead-summary") : ""}
       <div class="lead-actions">
         ${btn("detail:" + o.id, o.summary ? "查看解读" : "查看详情", "arrow", "btn primary")}
-        ${ext(o.url, "阅读原文")}
-        <div class="lead-icon-tools">${saveButton(o)}${btn("share:" + o.id, "分享到课题组", "shared", "icon-btn only")}</div>
+        ${ext(o.url, "阅读原文", o)}
+        <div class="lead-icon-tools">${saveButton(o)}${shareButton(o)}</div>
       </div>
     </div>
     ${
@@ -960,11 +1559,400 @@ function lead(o) {
   </section>`;
 }
 
-function saveButton(o) {
-  const yes = !!get(o.id)?.activity.save;
+function shareButton(o, label = "分享到课题组", cls = "icon-btn only") {
+  return personalMode ? "" : btn("share:" + o.id, label, "shared", cls);
+}
+
+// Keep checks local to this session. Rendering or filtering never contacts Zotero or reads a folder.
+const readingCache = new Map();
+const readingJobs = new Map();
+
+function readingCheckButton(total) {
+  if (!personalMode || !total) return "";
+  return btn("readingCheck", total > 10 ? "检查收录 · 前 10 篇" : "检查收录", "library", "btn ghost reading-check");
+}
+
+function readingLabels({ zotero, note }) {
+  let library = "状态未知";
+  if (zotero?.state === "existing") {
+    const pdf = zotero.pdf === true ? "有 PDF 附件" : zotero.pdf === false ? "无 PDF 记录" : "PDF 状态未知";
+    library = "已收录 · " + pdf;
+  } else if (zotero?.state === "missing") {
+    library = "未收录";
+  }
+  const notes = { found: "已有笔记", missing: "未找到笔记", unconfigured: "未配置目录" };
+  return [library, notes[note?.state] || "状态未知"];
+}
+
+function readingBadges(id) {
+  const record = readingCache.get(id);
+  if (!record) return "";
+  const [library, notes] = readingLabels(record);
+  return tag("Zotero · " + library, record.zotero?.state === "existing" ? "ok" : "") +
+    tag("Obsidian · " + notes, record.note?.state === "found" ? "ok" : "");
+}
+
+function readingMarker(o) {
+  return personalMode && ["home", "library", "saved"].includes(view)
+    ? `<div data-reading-id="${o.id}" class="reading-badges row wrap">${readingBadges(o.id)}</div>`
+    : "";
+}
+
+function readingDetail(o) {
+  const record = readingCache.get(o.id);
+  const { zotero, note } = record || {};
+  const [library, notes] = record ? readingLabels(record) : ["正在检查…", "正在检查…"];
+  const row = (name, label, more, tool) => `<div class="reading-row">
+    <div><strong>${name}</strong>　${esc(label)}
+      ${more ? `<small title="${esc(more)}">${esc(more)}</small>` : ""}
+    </div>${tool}
+  </div>`;
+  const known = note?.state === "found" || note?.state === "missing";
+  const noteButton = known
+    ? btn("readingNote:" + o.id, note.state === "found" ? "打开笔记" : "存入 Obsidian", note.state === "found" ? "up" : "plus", "btn ghost")
+    : btn("readingSettings:" + o.id, "设置笔记目录", "prefs", "btn ghost");
+  const location = [zotero?.collection, zotero?.matchedBy && "按 " + zotero.matchedBy + " 匹配"].filter(Boolean).join(" · ");
+  return `${row("Zotero", library, zotero?.reason || location, zoteroButton(o))}
+    ${row("Obsidian", notes, note?.state === "unconfigured" ? "" : note?.reason || note?.name, noteButton)}
+    <div class="between wrap"><small>PDF 状态仅依据本机 Zotero 附件元数据。</small>
+      ${btn("readingRetry:" + o.id, "重新检查", "sync", "text-link")}</div>`;
+}
+
+function updateReading(id, changes) {
+  readingJobs.delete(id);
+  readingCache.set(id, { ...readingCache.get(id), ...changes });
+  paintReading(id);
+}
+
+function paintReading(id) {
+  const marker = $(`[data-reading-id="${id}"]`);
+  const quick = $(`[data-reading-quick="${id}"]`);
+  const panel = $(`#readingStatus[data-doc="${id}"]`);
+  if (marker) marker.innerHTML = readingBadges(id);
+  if (quick) quick.innerHTML = zoteroButton(get(id), true);
+  if (panel && modal.open) {
+    panel.innerHTML = readingDetail(get(id));
+    refreshPdfLink(id);
+  }
+}
+
+async function checkReading(ids, button) {
+  const fresh = ids.filter((id) => !readingJobs.has(id));
+  if (!fresh.length) return;
+  const old = button?.innerHTML;
+  if (button) {
+    button.disabled = true;
+    button.textContent = "检查中…";
+  }
+  const task = api("reading/check", { ids: fresh });
+  fresh.forEach((id) => readingJobs.set(id, task));
+  try {
+    const { items } = await task;
+    for (const id of fresh) {
+      if (readingJobs.get(id) === task) updateReading(id, items[id] || { zotero: null, note: null });
+    }
+  } catch (err) {
+    const unknown = { state: "unknown", reason: err.message };
+    for (const id of fresh) {
+      if (readingJobs.get(id) === task) updateReading(id, { zotero: unknown, note: unknown });
+    }
+  } finally {
+    if (button?.isConnected) {
+      button.innerHTML = old;
+      button.disabled = false;
+    }
+  }
+}
+
+function zoteroButton(o, compact = false) {
+  if (!personalMode) return "";
+  if (readingCache.get(o.id)?.zotero?.key)
+    return btn("readingOpen:" + o.id, compact ? "查看 Zotero" : "在 Zotero 中查看", "up", compact ? "text-link zotero-quick" : "btn ghost");
+  return btn("zotero:" + o.id, "添加到 Zotero", compact ? "" : "plus", compact ? "text-link zotero-quick" : "btn ghost");
+}
+
+const oaJobs = new Map();
+const pdfJobs = new Set();
+
+function openAccessRow(o) {
+  if (!isPaper(o) || o.activity.dismiss) return "";
+  return `<div id="paperAccess" data-doc="${o.id}">
+    ${wantsPaper(o) ? `
+    <div class="between wrap">
+      <div><strong>获取这篇论文</strong><div class="fine">已标为想读，按需选择全文来源</div></div>
+      <div class="row wrap">
+        ${btn("oa:" + o.id, "查开放全文", "world", "btn ghost")}
+        ${btn("institution", "机构登录获取", "library", "btn ghost")}
+      </div>
+    </div>
+    <div id="institutionHelp" class="oa-summary" hidden>
+      <strong>在同一浏览器完成机构登录和下载</strong>
+      <p>选用你已登录的浏览器。若需登录，点 Access through your institution，按提示选择中国科技云（CSTCloud）或所在单位，返回出版社确认这篇论文可下载。</p>
+      <div class="row wrap">
+        ${btn("publisher:default", "默认浏览器", "up", "btn ghost")}
+        ${btn("publisher:edge", "Microsoft Edge", "up", "btn ghost")}
+      </div>
+      <p id="publisherStatus" role="status"></p>
+      <p id="institutionAdvice"></p>
+      <div class="between wrap">
+        ${btn("checkPdf", "检查附件", "sync", "text-link")}
+        ${ext("https://www.zotero.org/download/", "获取 Zotero Connector")}
+      </div>
+    </div>
+    <div id="oaResults" role="status"></div>`
+      : '<p class="fine">标为想读后，可查开放全文或通过机构获取。标记本身不会下载 PDF。</p>'}
+    <div id="pdfLocal" hidden>
+      <div class="between wrap">
+        <div><strong>链接本地 PDF</strong><div class="fine">先将文件放在长期保存的目录</div></div>
+        ${btn("pdfPick", "选择已下载 PDF", "paper", "btn ghost")}
+      </div>
+      <div id="pdfPreview"></div>
+    </div>
+    <div id="pdfStatus" role="status"></div>
+  </div>`;
+}
+
+window.addEventListener("focus", () => {
+  const panel = $("#paperAccess[data-recheck]");
+  if (!modal.open || !panel) return;
+  delete panel.dataset.recheck;
+  checkReading([+panel.dataset.doc]);
+});
+
+function refreshPdfLink(id) {
+  const panel = $(`#paperAccess[data-doc="${id}"]`);
+  if (!panel) return;
+  const z = readingCache.get(id)?.zotero;
+  const key = z?.state === "existing" && z.pdf === false ? z.key : "";
+  const local = $("#pdfLocal");
+  if (local.dataset.key !== key) $("#pdfPreview").replaceChildren();
+  local.dataset.key = key || "";
+  local.hidden = !key;
+  const advice = $("#institutionAdvice");
+  if (advice) advice.textContent = key
+    ? "已有题录。请在浏览器中下载这篇 PDF，再在下方选择文件链接到原条目，避免重复收录。"
+    : z?.pdf === true ? "Zotero 已有 PDF 附件记录，可先在 Zotero 中查看。"
+    : z?.state === "missing" ? "尚未收录。可在论文页点击浏览器里的 Zotero Connector 保存到个人库，再回来检查附件。"
+    : "暂未确认附件状态。请打开 Zotero 并检查附件后再决定是否收录。";
+}
+
+function openAccessResults({ state, links, message, issues }, o) {
+  const titles = { found: "找到开放版本线索", missing: "未找到公开版本", unavailable: "检索暂不可用", unsupported: "缺少可用标识" };
+  const rows = links.map(({ url, source, kind, version, license, ticket }, index) => {
+    let link;
+    try {
+      link = new URL(url);
+    } catch {
+      return "";
+    }
+    if (link.protocol !== "https:" || link.username || link.password) return "";
+    const meta = [link.hostname, version, license].filter(Boolean).join(" · ");
+    return `<div class="between wrap oa-link">
+      <div><strong>${esc(source)}</strong>${meta ? `<div class="fine">${esc(meta)}</div>` : ""}</div>
+      <div class="row wrap">
+        ${ext(link.href, kind === "pdf" ? "打开 PDF" : "前往全文页", o)}
+        ${kind === "pdf" && ticket ? btn("pdfSave:" + index, "保存 PDF", "down", "text-link") : ""}
+      </div>
+    </div>`;
+  }).join("");
+  return `<div class="oa-summary">
+    ${tag(titles[state] || "状态未知", rows ? "ok" : "warn")}
+    ${message ? `<p class="fine">${esc(message)}</p>` : ""}
+    ${rows}
+    ${issues.length ? `<p class="fine">${issues.map(esc).join(" · ")}</p>` : ""}
+  </div>`;
+}
+
+function bindPaperAccess(o) {
+  // Restrict tickets and async results to the article dialog that requested them.
+  const panel = $("#paperAccess"), help = $("#institutionHelp"), results = $("#oaResults");
+  const status = $("#pdfStatus"), publisher = $("#publisherStatus"), preview = $("#pdfPreview");
+  const local = $("#pdfLocal"), institution = $('[data-act="institution"]');
+  const current = () => modal.open && panel.isConnected;
+  const reveal = (el) => el.scrollIntoView({ block: "nearest" });
+  const fileInfo = (file) => file.name + " · " + (file.size / 1048576).toFixed(2) + " MB";
+  const id = o.id;
+  let links = [], selected;
+  institution?.setAttribute("aria-controls", help.id);
+  institution?.setAttribute("aria-expanded", "false");
+  refreshPdfLink(id);
+
+  async function search(button) {
+    if ((o.private || o.has_private) && !confirm("此条目含私人资料。仅用 DOI 检索公开来源，arXiv 编号在本机处理。继续检索？")) return;
+    button.disabled = true;
+    results.textContent = "正在检索公开来源…";
+    const job = oaJobs.get(id) || api("reading/oa/" + id, {});
+    oaJobs.set(id, job);
+    try {
+      const result = await job;
+      if (!current() || !wantsPaper(get(id)) || oaJobs.get(id) !== job) return;
+      links = result.links;
+      results.innerHTML = openAccessResults(result, o);
+    } catch (err) {
+      if (current()) results.textContent = err.message;
+    } finally {
+      if (oaJobs.get(id) === job) oaJobs.delete(id);
+      if (current()) {
+        button.disabled = false;
+        if (button.getBoundingClientRect().bottom > modal.getBoundingClientRect().top) reveal(results);
+      }
+    }
+  }
+
+  panel.addEventListener("click", async (e) => {
+    const button = e.target.closest("button[data-act]");
+    if (!button) return;
+    e.stopPropagation();
+    if (button.disabled) return;
+    const [action, option] = button.dataset.act.split(":");
+    if (["institution", "publisher", "oa", "pdfSave"].includes(action) && !wantsPaper(get(id)))
+      return toast("请先标为想读");
+    if (action === "institution") {
+      help.hidden = !help.hidden;
+      institution.setAttribute("aria-expanded", String(!help.hidden));
+      if (!help.hidden) reveal(help);
+      return;
+    }
+    if (action === "checkPdf") {
+      delete panel.dataset.recheck;
+      await checkReading([id], button);
+      if (current()) reveal(help);
+      return;
+    }
+    if (pdfJobs.has(id)) return toast("这篇论文的操作仍在进行，请稍候。");
+    if (action === "oa") return search(button);
+    if (action === "pdfCancel") {
+      selected = null;
+      preview.replaceChildren();
+      $('[data-act="pdfPick"]').focus();
+      return;
+    }
+    const feedback = action === "publisher" ? publisher : status;
+    const controls = panel.querySelectorAll("button:enabled");
+    controls.forEach((el) => { el.disabled = true; });
+    pdfJobs.add(id);
+    feedback.classList.remove("tool-error");
+    try {
+      if (action === "publisher") {
+        feedback.textContent = "正在打开论文页…";
+        const result = await api("reading/institution/" + id, { browser: option });
+        if (!result.opened) throw Error("未能打开浏览器，请尝试另一入口。");
+        panel.dataset.recheck = "1";
+        feedback.textContent = "已请求打开论文页。返回本窗口时会检查一次 Zotero 附件。";
+      } else if (action === "pdfSave") {
+        feedback.textContent = "请选择保存目录，正在等待下载…";
+        reveal(feedback);
+        const result = await api("reading/download/" + id, { ticket: links[option].ticket });
+        if (result.cancelled) {
+          feedback.textContent = "已取消保存。";
+          return;
+        }
+        // Never leave an earlier file queued for confirmation after saving a different copy.
+        selected = null;
+        preview.replaceChildren();
+        button.hidden = true;
+        feedback.textContent = "已保存 " + fileInfo(result) + "，目录为 " + result.folder + "。请打开核对内容。";
+      } else if (action === "pdfPick") {
+        selected = null;
+        preview.replaceChildren();
+        feedback.textContent = "请选择这篇论文的 PDF…";
+        const file = await api("reading/pdf/" + id + "/pick", {});
+        if (!current()) return;
+        if (file.cancelled) {
+          feedback.textContent = "已取消选择。";
+          return;
+        }
+        if (!file.ticket || file.mode !== "linked_file" || !file.key || file.key !== local.dataset.key)
+          throw Error("题录或附件状态已变化，请重新检查。");
+        selected = file;
+        feedback.textContent = "";
+        preview.innerHTML = `<div class="oa-summary">
+          <strong>核对文件和 Zotero 题录</strong>
+          <p>${esc(fileInfo(file))}</p><p>${esc(file.title)} · ${esc(file.key)}</p>
+          <p class="fine">仅检查了文件格式和头尾，请确认内容对应这篇论文。原件留在本机，移动后链接会失效，文件本身不随 Zotero 同步。</p>
+          <div class="row wrap">${btn("pdfAttach", "确认链接", "", "btn primary")}${btn("pdfCancel", "取消", "", "btn ghost")}</div>
+        </div>`;
+        $('[data-act="pdfCancel"]').focus({ preventScroll: true });
+        reveal(preview);
+      } else if (action === "pdfAttach") {
+        if (!selected || selected.key !== local.dataset.key) throw Error("请重新选择已下载的 PDF。");
+        preview.replaceChildren();
+        feedback.textContent = "正在链接到本机 Zotero，请留意授权窗口…";
+        const result = await api("reading/pdf/" + id + "/attach", { ticket: selected.ticket });
+        if (!result.ok) throw Error("未确认链接结果，请在 Zotero 中核对。");
+        feedback.textContent = "已在 Zotero 中链接本地 PDF，原文件请留在原处。";
+      }
+    } catch (err) {
+      feedback.classList.add("tool-error");
+      if (action === "pdfSave") button.hidden = true;
+      feedback.textContent = err.message + (action === "pdfSave" ? " 可用浏览器打开，或重新检索后再保存。" : "");
+    } finally {
+      if (action === "pdfAttach") {
+        selected = null;
+        readingJobs.delete(id);
+        await checkReading([id]);
+      }
+      pdfJobs.delete(id);
+      controls.forEach((el) => { el.disabled = false; });
+      if (current() && feedback.textContent) reveal(feedback);
+    }
+  });
+}
+
+function saveButton(o, inDetail = false) {
+  const live = get(o.id);
+  if (personalMode && !live) return "";
+  if (isPaper(live)) {
+    const dismissed = !!live.activity.dismiss;
+    const actions = dismissed ? [] : ["want", "read"];
+    if (db.modules.favorites) actions.unshift("save");
+    const stars = live.rating ? `<span class="rating-score">${esc(live.rating)} 星</span>` : "";
+    const switches = actions.map((action) => {
+      const pressed = !!live.activity[action];
+      const label = markLabels[action];
+      const name = action === "save" ? label : "标为" + label;
+      const title = pressed ? "取消" + label : name;
+      return `<button type="button" class="paper-mark mark-${action}" data-act="${action}:${o.id}" aria-pressed="${pressed}" title="${title}">
+        ${icon(action === "save" ? "saved" : action)}${inDetail && action === "want" && !pressed ? name : label}${!inDetail && action === "read" ? stars : ""}
+      </button>`;
+    }).join("");
+    return `<div class="paper-marks" role="group" aria-label="阅读标记" data-marks-id="${o.id}">
+      ${switches ? `<div class="paper-switches">${switches}</div>` : ""}
+      ${dismissed
+        ? `<span class="dismissed-label">不感兴趣${live.activity.read ? " · 已读" : ""} ${stars}</span>${btn("restore:" + o.id, "恢复", "", "text-link mark-restore")}`
+        : `<button type="button" class="mark-dismiss" data-act="dismiss:${o.id}" title="不再推荐这篇论文，移除想读标记">不感兴趣</button>`}
+    </div>`;
+  }
+  const yes = !!live?.activity.save;
   return db.modules.favorites
     ? btn("save:" + o.id, yes ? "取消收藏" : "收藏", "saved", "icon-btn only " + (yes ? "saved" : ""))
     : "";
+}
+
+function ratingRow(o) {
+  if (o.activity.dismiss)
+    return '<p class="rating-row fine">恢复后可更改阅读状态和评价。如需获取全文，请恢复后重新标为想读。</p>';
+  if (!o.activity.read) return "";
+  const rating = o.rating || 0;
+  const stars = ratingLabels.slice(1).map((label, i) => {
+    const n = i + 1;
+    const name = n + " 星 · " + label;
+    return `<button type="button" class="rating-star${n <= rating ? " filled" : ""}" data-act="rating:${o.id}:${n}" aria-pressed="${n === rating}" aria-label="${name}" title="${name}">${icon("rating")}</button>`;
+  }).join("");
+  return `<div class="between wrap rating-row">
+    <div><strong>阅读评价</strong><div class="fine">${rating ? rating + " 星 · " + ratingLabels[rating] : "这篇论文对你有帮助吗？"}</div></div>
+    <div class="row wrap">
+      <div class="rating-stars" role="group" aria-label="阅读评价，1 星没有帮助，5 星很有帮助">${stars}</div>
+      ${rating ? btn("rating:" + o.id + ":0", "清除评价", "", "text-link") : ""}
+    </div>
+  </div>`;
+}
+
+function feedbackReason(feedback, title = "阅读反馈") {
+  if (!feedback) return "";
+  const { bonus, reasons } = feedback;
+  const label = bonus > 0 ? "+" + bonus : bonus < 0 ? String(bonus) : "0 · 已抵消";
+  return `<div class="learning-match">${tag(title + " " + label, bonus > 0 ? "ok" : bonus < 0 ? "warn" : "")} ${reasons.map(esc).join(" · ")}</div>`;
 }
 
 function entry(o, g = false) {
@@ -988,11 +1976,12 @@ function entry(o, g = false) {
           ${o.summary || o.excerpt ? renderSummary(o.summary || o.excerpt, "entry-summary") : ""}
         </div>
         ${
-          o.image
+          o.image && !isPdfUrl(o.image)
             ? `<img class="entry-thumb" src="${esc(o.image)}" alt="" referrerpolicy="no-referrer" loading="lazy" onerror="this.hidden=true">`
             : ""
         }
       </div>
+      ${readingMarker(o)}
       <div class="entry-foot">
         <div class="entry-notes">
           <span class="entry-code-inline">${esc(o.code)}</span>
@@ -1000,10 +1989,20 @@ function entry(o, g = false) {
           ${kws && o.evidence ? `<span class="sep">·</span>` : ""}
           ${o.evidence ? `<span class="entry-evidence">${esc(o.evidence)}</span>` : ""}
         </div>
-        <div class="entry-tools">${ext(o.url, "原文")}${saveButton(o)}${btn("share:" + o.id, "分享", "shared", "icon-btn only")}</div>
+        <div class="entry-tools">${ext(o.url, "原文", o)}${personalMode && view === "library" ? `<span data-reading-quick="${o.id}">${zoteroButton(o, true)}</span>` : ""}${saveButton(o)}${shareButton(o, "分享")}</div>
       </div>
     </div>
   </article>`;
+}
+
+function trackedKeywords() {
+  return [
+    ...new Set(
+      Object.values(db.rules.topics)
+        .filter((t) => t.enabled)
+        .flatMap((t) => [...t.any, ...t.must]),
+    ),
+  ];
 }
 
 function rail(a, g) {
@@ -1014,13 +2013,7 @@ function rail(a, g) {
       .map((r) => r.success)
       .sort()
       .at(-1),
-    trackedTerms = [
-      ...new Set(
-        Object.values(p.topics)
-          .filter((t) => t.enabled)
-          .flatMap((t) => [...t.any, ...t.must]),
-      ),
-    ].slice(0, 14);
+    trackedTerms = trackedKeywords().slice(0, 14);
 
   return `<aside class="marginalia" aria-label="本期编目与附记">
     <section class="margin-section">
@@ -1160,8 +2153,8 @@ function wechatPage() {
       ? rows.filter((x) => !x.blocked)
       : recent.filter((x) => !x.blocked && (feedMode === "all" || x.wxFeed === feedMode));
   return `<section class="stack settings">
-  ${heading("公众号", db.wechat.wechrss?.enabled ? "扫码登录微信读书后粘贴文章链接，或从下方公开目录选择。" : "从公开目录选择公众号并设置板块。", btn("wxCatalog", "更新目录", "sync", "btn ghost"), "WECHAT")}
-  ${wechrssForm()}
+  ${heading("公众号", !personalMode && db.wechat.wechrss?.enabled ? "扫码登录微信读书后粘贴文章链接，或从下方公开目录选择。" : "从公开目录选择公众号并设置板块。", btn("wxCatalog", "更新目录", "sync", "btn ghost"), "WECHAT")}
+  ${personalMode ? "" : wechrssForm()}
   <div class="sheet stack">
     <div class="between wrap"><h2>从公开目录添加</h2><span class="fine">可搜索 ${count} 个来源</span></div>
     ${
@@ -1189,7 +2182,7 @@ function wechatPage() {
        <p class="fine">${x.feed.startsWith("wechrss-") ? "WechRss · " : x.feed === "ai4mat-index" ? "转载索引 · 收录不完整，按转载日期排序 · " : ""}${x.success ? date(x.success) + " 同步 · " + x.count + " 篇" : "尚未同步"} ${esc(x.error || "")}</p></div>
        <div class="row wrap">${btn("wxSync:" + x.feed, "同步", "sync", "btn ghost")}${btn("wxRemove:" + x.feed, "取消订阅", "", "text-link")}</div></div>`,
         )
-        .join("") || '<p class="sub">还没有个人订阅。下方也会显示课题组内置的公众号文章。</p>'
+        .join("") || (personalMode ? '<p class="sub">还没有订阅公众号。</p>' : '<p class="sub">还没有个人订阅。下方也会显示课题组内置的公众号文章。</p>')
     }
   </div>
   <div id="wxPosts" class="sheet stack">
@@ -1202,7 +2195,7 @@ function wechatPage() {
         .map(
           (
             x,
-          ) => `<div class="source wx-post"><div class="row" style="gap:12px;align-items:flex-start">${x.image ? `<img class="entry-thumb" style="width:76px;height:54px;flex:0 0 76px;margin-top:2px" src="${esc(x.image)}" alt="" referrerpolicy="no-referrer" loading="lazy" onerror="this.hidden=true">` : ""}<div><p class="fine">${esc(x.source)} · ${x.index_url ? "转载于 " : ""}${shortDate(x.date)} ${esc(x.blocked)} ${x.index_url ? ext(x.index_url, "核对出处") : ""}</p>
+          ) => `<div class="source wx-post"><div class="row" style="gap:12px;align-items:flex-start">${x.image && !isPdfUrl(x.image) ? `<img class="entry-thumb" style="width:76px;height:54px;flex:0 0 76px;margin-top:2px" src="${esc(x.image)}" alt="" referrerpolicy="no-referrer" loading="lazy" onerror="this.hidden=true">` : ""}<div><p class="fine">${esc(x.source)} · ${x.index_url ? "转载于 " : ""}${shortDate(x.date)} ${esc(x.blocked)} ${x.index_url ? ext(x.index_url, "核对出处") : ""}</p>
     ${btn("detail:" + x.id, x.headline || x.title, "", "text-link")}</div></div><div class="row wrap">${ext(x.url, "原文")}${btn((showHidden ? "wxRestore:" : "wxHide:") + x.id, showHidden ? "恢复" : "标为广告", "", "text-link")}</div></div>`,
         )
         .join("") || empty("此处暂无文章")
@@ -1212,6 +2205,7 @@ function wechatPage() {
 }
 
 function deliveryLabel(group) {
+  if (personalMode) return db.jobs ? "本机生成存档 · 北京时间" : "本机定时生成未开启";
   if (db.previewMode) return "新版预览 · 本端口不运行定时投递";
   if (!db.jobs) return "调度未开启，无法定时推送";
   if (db.demo) return "仅生成网页存档 · 北京时间";
@@ -1234,9 +2228,9 @@ function llmPanel() {
   return `<div class="sheet stack">
     <div class="sheet-head between wrap">
       <h2>个人大模型 API</h2>
-      <span class="fine">${cfg.configured ? "已配置 · " + esc(cfg.model) : "未配置（每成员自行接入）"}</span>
+      <span class="fine">${cfg.configured ? "已配置 · " + esc(cfg.model) : personalMode ? "未配置" : "未配置（每成员自行接入）"}</span>
     </div>
-    <p class="fine">用于英文论文生成「中文标题 + 约 200 字中文解读」与个人周报归纳。API Key 仅保存在本机并归你本人使用，管理员和其他成员无法查看或共用。</p>
+    <p class="fine">用于英文论文生成「中文标题 + 约 200 字中文解读」与个人周报归纳。${personalMode ? "启用后，相关内容会发送至所选模型，可能产生费用。" : "API Key 仅保存在本机并归你本人使用，管理员和其他成员无法查看或共用。"}</p>
     <form id="llmForm" class="stack">
       <div class="fields">
         <label>模型提供商<select id="llmProvider" name="provider">${Object.entries(providers)
@@ -1256,7 +2250,7 @@ function llmPanel() {
         </select></label>
         <label class="wide">API Key ${cur.regUrl ? `· <a id="llmRegLink" href="${esc(cur.regUrl)}" target="_blank" rel="noopener noreferrer">获取 Key</a>` : `<a id="llmRegLink" hidden target="_blank" rel="noopener noreferrer">获取 Key</a>`}<input id="llmKey" name="apiKey" type="password" autocomplete="off" maxlength="512" placeholder="${cfg.keyHint ? "已保存 " + esc(cfg.keyHint) + "（留空保持不变）" : cfg.provider === "ollama" ? "本地 Ollama 可留空" : "粘贴你的 API Key"}"></label>
       </div>
-      <label class="check-row"><input name="autoDaily" type="checkbox" ${cfg.autoDaily ? "checked" : ""}><span>每日晨报自动生成英文论文中文标题与约 200 字解读</span></label>
+      <label class="check-row"><input name="autoDaily" type="checkbox" ${cfg.autoDaily && (!personalMode || cfg.configured) ? "checked" : ""}><span>每日晨报自动生成英文论文中文标题与约 200 字解读</span></label>
       <div class="row wrap">
         <button type="submit" class="btn primary">保存配置</button>
         ${cfg.configured ? btn("llmTest", "测试连接", "sync", "btn ghost") : ""}
@@ -1285,7 +2279,7 @@ function websearchPanel() {
             const st = engines[code] || { enabled: false, configured: false, keyHint: "" };
             return `<div class="source stack" style="padding:12px 14px;border:1px solid var(--rule);border-radius:var(--r);background:var(--paper)">
               <div class="between wrap">
-                <label class="check-row"><input name="eng_${esc(code)}_on" type="checkbox" ${st.enabled ? "checked" : ""}><strong>${esc(meta.label || meta.name)}</strong></label>
+                <label class="check-row"><input name="eng_${esc(code)}_on" type="checkbox" ${st.enabled && (!personalMode || st.configured) ? "checked" : ""}><strong>${esc(meta.label || meta.name)}</strong></label>
                 <div class="row wrap">
                   ${meta.regUrl ? `<a class="text-link" href="${esc(meta.regUrl)}" target="_blank" rel="noopener noreferrer">获取 Key</a>` : ""}
                   ${st.configured ? btn("searchTest:" + code, "测试", "sync", "text-link") : ""}
@@ -1302,7 +2296,7 @@ function websearchPanel() {
         <label>检索近几天<input name="days" type="number" min="1" max="14" value="${cfg.days || 3}"></label>
         <label class="wide">中英双语检索词（每行一条，最多 6 条）<textarea class="profile-textarea" name="queries" rows="4" placeholder="${esc((cfg.defaultQueries || []).join("\n"))}">${esc((cfg.queries || []).join("\n"))}</textarea></label>
       </div>
-      <label class="check-row"><input name="enabled" type="checkbox" ${cfg.enabled ? "checked" : ""}><span>在每日智能精筛前自动执行联网搜索</span></label>
+      <label class="check-row"><input name="enabled" type="checkbox" ${cfg.enabled && (!personalMode || activeNames.length) ? "checked" : ""}><span>在每日智能精筛前自动执行联网搜索</span></label>
       <div class="row wrap">
         <button type="submit" class="btn primary">保存搜索配置</button>
       </div>
@@ -1310,18 +2304,454 @@ function websearchPanel() {
   </div>`;
 }
 
+const researchPresets = [
+  // Subscriptions use literal keywords. Projects recognize bilingual equivalents.
+  ["界面热输运", ["thermal boundary conductance", "thermal boundary resistance", "interfacial thermal", "Kapitza", "Si-on-SiC", "界面热导", "界面热阻"],
+    ["界面热输运", "界面热导", "界面热阻", "Si-on-SiC", "声子透射"]],
+  ["机器学习势与声子", ["machine learning potential", "machine-learned interatomic", "neuroevolution potential", "MLIP", "MLFF", "phonon", "phonons", "声子", "机器学习势"],
+    ["机器学习势", "神经演化势", "声子", "GPUMD"]],
+  ["器件自热", ["self-heating", "self heating", "electrothermal", "electro-thermal", "SOI MOSFET", "TCAD", "自热效应", "电热耦合"],
+    ["器件自热", "电热耦合", "SOI MOSFET", "TCAD", "LDMOS"]],
+];
+
+function presetButtons(action) {
+  const label = action === "preset" ? "追加关注词" : "填写归类词";
+  return `<div class="row wrap" role="group" aria-label="${label}"><span class="fine">${label}</span>
+    ${researchPresets.map(([name], i) => btn(action + ":" + i, name, "", "pick-btn")).join("")}</div>`;
+}
+
+function projectDialog(focus) {
+  const { semantic, explore } = db.recommendations;
+  const setting = (key, label, enabled, note) => `<div class="project-setting">
+    <label class="toggle"><input type="checkbox" id="${key}" data-recommendation ${checked(enabled)}><span>${label}</span></label>
+    <p class="fine">${note}</p>
+  </div>`;
+  show("科研项目与推荐", `<section class="reading-tool">
+    <div class="between wrap"><h3>我的项目</h3>${btn("projectEdit:0", "新建项目", "plus", "btn primary")}</div>
+    <p class="sub">每篇论文归入一个项目。阅读反馈、语义关联和自动调权按组独立学习，Zotero 学习结果共用。</p>
+    ${db.projects.map((p) => `<div class="reading-row project-row">
+      <div><strong>${esc(p.name)}</strong>　<span class="fine">${p.count} 篇</span>
+        <small>${esc(p.terms.join(" · ") || "仅手动归类")}</small></div>
+      <button type="button" data-act="projectEdit:${p.id}" class="text-link" aria-label="编辑项目 ${esc(p.name)}">编辑</button>
+    </div>`).join("")}
+    <p class="fine">${db.projects.length ? "可在文献库和科研洞察中切换项目，在论文详情中修改归属。" : "还没有项目，所有论文在同一组学习。新建后会根据项目关键词归类现有论文。"}</p>
+  </section>
+  <section class="reading-tool">
+    <h3>推荐方式</h3>
+    ${setting("semantic", "语义推荐", semantic, "在本机识别中英文别名和相关概念，参考同组的正负反馈调整排序。")}
+    ${setting("explore", "探索推荐", explore, "按规则选满至少 5 篇论文且有合适备选时，最后一篇可来自未覆盖的项目或相关新主题。保留订阅限制。")}
+    <p class="fine">开关即时保存，适用于全部项目。已生成的晨报保持原样。</p>
+  </section>`);
+  if (focus) $(focus)?.focus({ preventScroll: true });
+}
+
+function projectEditor(id) {
+  const project = db.projects.find((p) => p.id === id);
+  show(project ? "编辑科研项目" : "新建科研项目", `<form id="projectForm" class="stack" data-id="${id}">
+    ${project ? "" : presetButtons("projectPreset")}
+    <label>项目名称<input name="name" required maxlength="40" value="${esc(project?.name)}" placeholder="例如 Si-on-SiC 界面热输运"></label>
+    <label>归类关键词<textarea name="terms" rows="4" placeholder="用逗号或换行分隔，留空仅手动归类">${esc(project?.terms.join("，"))}</textarea></label>
+    <p class="fine">最多 24 个词，每词不超过 60 字。已收录的中英文同义词合计一次。论文归入命中词最多的项目，并列或无匹配时留在未分组。手动指定优先，订阅词保持原样。</p>
+    <div class="modal-foot between wrap">
+      ${project ? btn("projectRemove:" + id, "删除项目", "", "text-link") : ""}
+      <div class="row wrap">${btn("projects", "取消", "", "btn ghost")}<button class="btn primary">保存项目</button></div>
+    </div>
+  </form>`);
+  $('#projectForm [name="name"]').focus();
+}
+
+async function saveProject(path, data, control, message) {
+  const result = await api("reading/" + path, data);
+  try {
+    // Leave unsaved subscription, model and search settings in the DOM.
+    const previous = db;
+    const latest = await api("dashboard");
+    if (db !== previous) return;
+    db = latest;
+    normalizeProjectFilter();
+  } catch (err) {
+    modal.close();
+    throw Error("设置已保存，请刷新后查看新的分组和推荐。" + err.message);
+  }
+  if (modal.open && control.isConnected) {
+    if (path !== "recommendations") projectDialog(`[data-act="projectEdit:${result.id || 0}"]`);
+    toast(message);
+  }
+}
+
+function learningProfile(profile) {
+  const groups = [["主题", profile.terms], ["作者", profile.authors], ["期刊", profile.journals]];
+  return `<section class="reading-tool">
+    <div class="between wrap"><strong>${esc(profile.scope)}</strong><small>${date(profile.learnedAt)}</small></div>
+    <p class="fine">${profile.limited ? "仅纳入最近的" : "纳入"} ${esc(profile.count)} 篇论文。下方数字为相关论文篇数。${profile.count < 5 ? "样本较少，建议扩大范围。" : ""}</p>
+    ${groups.map(([label, items]) => {
+      if (!items.length) return "";
+      const chips = items.map(({ name, count }) => tag(name + " · " + count));
+      return `<div class="learning-group"><strong>${label}</strong><div>
+        <div class="row wrap">${chips.slice(0, 5).join("")}</div>
+        ${chips.length > 5 ? `<details><summary>更多${label}（${chips.length - 5}）</summary><div class="row wrap">${chips.slice(5).join("")}</div></details>` : ""}
+      </div></div>`;
+    }).join("")}
+  </section>`;
+}
+
+function learningChanges(changes) {
+  const rank = (n) => n == null ? "未入选" : "第 " + n + " 名";
+  return `<section class="reading-tool">
+    <h3>推荐排序预览</h3>
+    <p class="fine">按已保存的订阅规则比较当前与预览名次，未调用 AI。主题匹配加 2 分，作者和期刊各加 1 分，合计最多 3 分。</p>
+    ${changes.length ? `<div class="compact-list">${changes.map((o) => `<div class="compact">
+      <div class="row wrap">${tag(rank(o.before) + " → " + rank(o.after), o.after && (!o.before || o.after < o.before) ? "ok" : "")}
+        ${o.bonus ? `<small>+${esc(o.bonus)}　${o.reasons.map(esc).join(" · ")}</small>` : ""}
+      </div>
+      <strong class="compact-title">${esc(o.title)}</strong>
+    </div>`).join("")}</div>` : '<p class="sub">当前候选论文没有新增匹配或名次变化。</p>'}
+  </section>`;
+}
+
+function learningDialog() {
+  show("Zotero 学习", `<div id="learningPanel" class="reading-tool">
+    <p id="learnStatus" class="sub" role="status"></p><div id="learnView" class="stack"></div>
+  </div>`, "ZOTERO");
+  const panel = $("#learningPanel"), status = $("#learnStatus"), content = $("#learnView");
+  const current = () => panel.isConnected && modal.open;
+  let saved, proposal, choices = [], scope = "", loaded = false;
+
+  function render() {
+    const { active, enabled } = saved;
+    modal.scrollTop = 0;
+    if (proposal) {
+      const profile = proposal.preview;
+      const empty = !profile.terms.length && !profile.authors.length && !profile.journals.length;
+      content.innerHTML = `<div class="between wrap">
+          ${tag("预览 · 尚未保存", "warn")}
+          <div class="row wrap">${btn("learnBack", "返回选择", "", "btn ghost")}
+            ${btn("learnApply", active ? "替换并启用" : "启用学习结果", "", "btn primary")}</div>
+        </div>
+        ${empty ? '<p class="hint">没有提取到重复出现的主题、作者或期刊，请扩大范围后再试。</p>' : ""}
+        ${learningProfile(profile)}
+        ${empty ? "" : learningChanges(proposal.changes)}`;
+      $('[data-act="learnApply"]').disabled = empty;
+      return;
+    }
+    content.innerHTML = `<section class="reading-tool">
+      <div class="between wrap">
+        <h3>从文献库学习阅读偏好</h3>
+        ${tag(enabled ? "已启用" : active ? "已停用" : "未启用", enabled ? "ok" : "")}
+      </div>
+      <p class="sub">研讯在本机分析最近加入的最多 500 条期刊论文、会议论文和预印本。启用后为符合订阅条件的论文加分，保留原有筛选词和历史晨报。</p>
+      <div class="between wrap"><label for="learningScope">学习范围 · 含子分类</label>
+        ${btn("learnLoad", loaded ? "刷新分类" : "加载分类", "sync", "text-link")}</div>
+      <select id="learningScope"><option value="">我的文库（全部）</option>
+        ${choices.map(({ key, name }) => `<option value="${esc(key)}">${esc(name)}</option>`).join("")}
+      </select>
+      <div class="row wrap">
+        ${btn("learnPreview", active ? "重新学习并预览" : "学习并预览", "library", "btn primary")}
+        ${active ? btn("learnToggle", enabled ? "停用" : "恢复启用", "", "btn ghost") +
+          btn("learnClear", "清除学习结果", "", "text-link") : '<small>请先打开 Zotero，预览后再决定是否启用。</small>'}
+      </div>
+    </section>${active ? learningProfile(active) : ""}`;
+    $("#learningScope").value = scope;
+  }
+
+  async function update(action) {
+    if (panel.hasAttribute("aria-busy")) return;
+    if (action === "learnClear" && !confirm("清除本机保存的学习结果并停用加分？Zotero 文献和订阅设置会保留。")) return;
+    if (action === "learnBack") {
+      proposal = null;
+      status.textContent = "";
+      render();
+      return;
+    }
+    const controls = panel.querySelectorAll("button:enabled, select:enabled");
+    controls.forEach((el) => { el.disabled = true; });
+    panel.setAttribute("aria-busy", "true");
+    status.classList.remove("tool-error");
+    status.textContent = action === "learnPreview" ? "正在读取本机 Zotero 题录并比较推荐排序…" :
+      action === "learnLoad" ? "正在读取 Zotero 分类…" : "正在更新学习设置…";
+    try {
+      let note = "";
+      if (action === "init") {
+        saved = await api("learning");
+        scope = saved.active?.collection || "";
+        if (scope) choices = [{ key: scope, name: saved.active.scope }];
+      } else if (action === "learnLoad") {
+        choices = (await api("learning/collections")).collections;
+        loaded = true;
+        if (!choices.length) note = "没有可选分类，可直接从整个个人库学习。";
+        if (scope && !choices.some((x) => x.key === scope)) {
+          scope = "";
+          note = "原分类已找不到，请重新选择学习范围。";
+        }
+      } else if (action === "learnPreview") {
+        proposal = await api("learning/preview", { collection: scope });
+      } else {
+        if (action === "learnApply") saved = await api("learning/apply", { token: proposal.token });
+        if (action === "learnToggle") saved = await api("learning/enabled", { enabled: !saved.enabled });
+        if (action === "learnClear") {
+          saved = await api("learning/clear", {});
+          scope = "";
+          loaded = false;
+          choices = [];
+        }
+        proposal = null;
+        note = saved.enabled ? "已启用，新推荐将按学习结果加分。" : saved.active ? "已停用，学习结果已保留。" : "已清除学习结果。";
+        // Keep the open preferences form intact, including edits outside the rules draft.
+        try {
+          const previous = db;
+          const latest = await api("dashboard");
+          if (db === previous) db = latest;
+        } catch {
+          note += "刷新推荐失败，请重新打开晨报。";
+        }
+      }
+      if (current()) {
+        status.textContent = note;
+        render();
+      }
+    } catch (err) {
+      if (!current()) return;
+      status.classList.add("tool-error");
+      status.textContent = err.message;
+      if (action === "init") content.innerHTML = btn("init", "重试", "sync", "btn ghost");
+      modal.scrollTop = 0;
+    } finally {
+      controls.forEach((el) => { el.disabled = false; });
+      panel.removeAttribute("aria-busy");
+    }
+  }
+
+  panel.addEventListener("change", (e) => { if (e.target.id === "learningScope") scope = e.target.value; });
+  panel.addEventListener("click", (e) => {
+    const button = e.target.closest("button[data-act]");
+    if (!button) return;
+    e.stopPropagation();
+    update(button.dataset.act);
+  });
+  update("init");
+}
+
+function readingToolsForm(notes, returnId) {
+  const vaults = notes.vaults?.length ? notes.vaults : notes.suggestedFolder ? [notes.suggestedFolder] : [];
+  return `<section class="reading-tool">
+    <h3>Obsidian 文献笔记</h3>
+    <p class="fine">选仓库根目录会使用其下的「研讯文献」，首次存笔记时创建。也可选已有专用目录。仅在该目录检查 Markdown 笔记，已有笔记保留原文。</p>
+    ${vaults.length ? `<label class="vault-choice">已登记的仓库
+      <select id="notesVault"><option value="">选择仓库，填入下方路径</option>
+        ${vaults.map((path) => `<option value="${esc(path)}">${esc(path)}</option>`).join("")}
+      </select></label>` : ""}
+    <div class="path-picker">
+      <input id="notesFolder" value="${esc(notes.folder)}" aria-label="笔记目录" autocomplete="off" placeholder="粘贴绝对路径，留空保存可关闭">
+      ${btn("readingPick", "选择目录", "", "btn ghost")}
+    </div>
+    <div class="row wrap">${btn("readingFolderSave", "保存目录", "", "btn primary")}
+      <span class="fine" id="notesFeedback" role="status">${notes.configured ? "当前目录　" + esc(notes.folder) : "未启用 · 保存后生效"}</span>
+    </div>
+  </section>
+  <section class="reading-tool">
+    <div class="between wrap"><h3>微信推送 · Server酱 Turbo</h3><span id="mobileState"></span></div>
+    <p class="fine">在 Server酱 Turbo 绑定微信后填入 SendKey，安卓和 iPhone 均可接收。密钥仅在本机受保护保存。</p>
+    <input id="mobileKey" type="password" aria-label="Server酱 SendKey" autocomplete="off" spellcheck="false">
+    <label>晨报内容
+      <select id="mobileFormat" aria-describedby="mobileFormatHint">
+        <option value="links">原题与链接</option>
+        <option value="digest">本地导读</option>
+        <option value="review">中文解读（使用模型）</option>
+      </select>
+    </label>
+    <p class="fine" id="mobileFormatHint" aria-live="polite"></p>
+    <label class="check-row"><input id="mobileEnabled" type="checkbox"><span>自动推送新生成的当日晨报和当天补报</span></label>
+    <p class="fine">仅推送公开论文。启用后请保持研讯运行。今日晨报生成后可手动推送，手动与自动合计每天最多尝试一次。保存密钥即可测试，测试不占晨报次数。</p>
+    <div class="row wrap">
+      ${btn("mobileSave", "保存推送设置", "", "btn primary")}
+      ${btn("mobileTest", "发送测试消息", "", "btn ghost")}
+      ${btn("mobileToday", "推送今日", "", "btn ghost")}
+      ${btn("mobileClear", "清除密钥", "", "text-link")}
+    </div>
+    <p class="fine" id="mobileLast"></p>
+    <p class="fine" id="mobileFeedback" role="status"></p>
+  </section>
+  ${returnId ? `<div class="modal-foot">${btn("detail:" + Number(returnId), "返回文献详情", "", "text-link")}</div>` : ""}`;
+}
+
+function readingSettings(returnId) {
+  show("文献工具", '<div id="readingTools" class="stack"><p class="sub">正在读取本机设置…</p></div>', "READING TOOLS");
+  const panel = $("#readingTools");
+  const active = () => modal.open && panel.isConnected;
+  const formatHints = {
+    links: "仅发送论文原题和原文链接。",
+    digest: "前 2 篇优先展示，其余列入速览。本机整理作者、期刊、主题和公开摘要的原文摘录，不调用模型。没有摘要时只列题录。",
+    review: (db.llm?.configured ? "" : "暂未配置模型，可在「订阅设置 → 模型解读与联网搜索」中设置。") +
+      "每期最多将 5 篇公开论文的题名和摘要发给选定的模型，可能产生费用。中文解读会随晨报发送到微信。模型不可用时改用本地导读，没有摘要时只列题录。",
+  };
+  let mobile;
+
+  function renderMobile(value) {
+    const { configured, enabled, last } = value;
+    mobile = { ...value, format: configured ? value.format || "links" : "digest" };
+    $("#mobileState").innerHTML = enabled ? tag("自动推送已开启", "ok") : tag(configured ? "已配置 · 自动推送关闭" : "未配置");
+    $("#mobileKey").value = "";
+    $("#mobileKey").placeholder = configured ? "密钥已保存，留空保持不变" : "粘贴 SendKey";
+    $("#mobileFormat").value = mobile.format;
+    $("#mobileFormatHint").textContent = formatHints[mobile.format];
+    $("#mobileEnabled").checked = enabled;
+    $('[data-act="mobileTest"]').disabled = !configured;
+    $('[data-act="mobileToday"]').disabled = !configured || !enabled;
+    $('[data-act="mobileClear"]').hidden = !configured;
+    $("#mobileLast").textContent = last ? [last.date, last.message].filter(Boolean).join(" · ") : "";
+    $("#mobileLast").classList.toggle("tool-error", ["rejected", "uncertain"].includes(last?.state));
+  }
+
+  function fillPath(folder) {
+    $("#notesFolder").value = folder;
+    $("#notesFeedback").textContent = "路径已填入，请保存目录";
+  }
+
+  async function update(action) {
+    if (panel.hasAttribute("aria-busy")) return;
+    const isMobile = action.startsWith("mobile");
+    const feedback = $(isMobile ? "#mobileFeedback" : "#notesFeedback");
+    const sendkey = $("#mobileKey").value.trim();
+    const enabled = $("#mobileEnabled").checked;
+    const format = $("#mobileFormat").value;
+    const manual = action === "mobileTest" || action === "mobileToday";
+    feedback.classList.remove("tool-error");
+    if (manual && (sendkey || enabled !== mobile.enabled || format !== mobile.format)) {
+      feedback.textContent = "请先保存推送设置，再发送消息";
+      return;
+    }
+    if (action === "mobileSave" && format === "review" && mobile.format !== "review" &&
+        !confirm("确认启用微信晨报的中文解读？\n\n" + formatHints.review)) return;
+    if (manual && !confirm(action === "mobileTest"
+      ? "确认通过 Server酱向已绑定的微信发送一条测试消息？"
+      : "确认通过 Server酱向已绑定的微信推送今日晨报的公开论文？今天将不再自动推送。")) return;
+    if (action === "mobileClear" && !confirm("确认清除本机 SendKey 并关闭手机推送？")) return;
+    panel.setAttribute("aria-busy", "true");
+    const controls = panel.querySelectorAll("button:enabled, input:enabled, select:enabled");
+    controls.forEach((el) => { el.disabled = true; });
+    feedback.textContent = manual ? "正在发送，请稍候…" : "处理中…";
+    let updated;
+    try {
+      if (action === "readingPick") {
+        const { folder } = await api("reading/pick", {});
+        if (!active()) return;
+        if (folder) fillPath(folder);
+        else feedback.textContent = "已取消选择";
+      } else if (action === "readingFolderSave") {
+        const notes = await api("reading/notes", { folder: $("#notesFolder").value.trim() });
+        // Ignore stale results from the previous folder, even if the settings dialog closed.
+        readingCache.clear();
+        readingJobs.clear();
+        $$("[data-reading-id], #readingStatus").forEach((el) => paintReading(+(el.dataset.readingId || el.dataset.doc)));
+        if (!active()) return;
+        $("#notesFolder").value = notes.folder;
+        feedback.textContent = notes.configured ? "已保存　" + notes.folder : "已关闭笔记目录";
+      } else {
+        const routes = { mobileSave: "config", mobileClear: "clear", mobileTest: "test", mobileToday: "today" };
+        updated = await api("mobile/" + routes[action], action === "mobileSave" ? { sendkey, enabled, format } : {});
+        if (!active()) return;
+        feedback.textContent = manual ? "" : action === "mobileClear" ? "已清除密钥" : "推送设置已保存";
+      }
+    } catch (err) {
+      feedback.classList.add("tool-error");
+      feedback.textContent = sendkey ? err.message.replaceAll(sendkey, "••••") : err.message;
+    } finally {
+      panel.removeAttribute("aria-busy");
+      controls.forEach((el) => { el.disabled = false; });
+      if (active() && updated) renderMobile(updated);
+    }
+  }
+
+  panel.addEventListener("click", (e) => {
+    const button = e.target.closest("button[data-act]");
+    if (!button || button.dataset.act.startsWith("detail:")) return;
+    e.stopPropagation();
+    update(button.dataset.act);
+  });
+  panel.addEventListener("change", (e) => {
+    if (e.target.id === "notesVault" && e.target.value) fillPath(e.target.value);
+    if (e.target.id === "mobileFormat") $("#mobileFormatHint").textContent = formatHints[e.target.value];
+  });
+  api("reading/settings").then(({ notes, mobile }) => {
+    if (!active()) return;
+    panel.innerHTML = readingToolsForm(notes, returnId);
+    renderMobile(mobile);
+  }).catch((err) => {
+    if (active()) panel.textContent = err.message;
+  });
+}
+
 function settings() {
   if (!draft) draft = structuredClone(pref());
   const p = draft;
-  return `<section class="stack settings">
-    ${heading("订阅设置", "用逗号或换行分隔多个关键词。英文短词按完整词匹配。", db.user.admin ? scopeSwitch() : "", "PREFERENCES")}
+  return `<section class="stack settings${personalMode ? " subscriptions" : ""}">
+    ${personalMode ? personalSettings(p) : teamSettings(p)}
+    <div class="sheet between foot">
+      <span class="fine desk-only">${personalMode ? "预览不会保存修改" : team ? "当前编辑：群推荐规则" : "当前编辑：个人订阅规则"}</span>
+      <div class="row">${btn("simulate", "预览匹配", "", "btn ghost")}${btn("saveRules", "保存设置", "", "btn primary")}</div>
+    </div>
+  </section>`;
+}
+
+function personalSettings(p) {
+  const paper = p.topics.paper;
+  const tools = btn("projects", "科研项目与推荐", "", "text-link") +
+    btn("learning", "Zotero 学习", "", "text-link") + btn("readingSettings", "文献工具", "", "text-link");
+  return `${heading("订阅设置", "", tools)}
+    <div class="sheet stack subscription-main">
+      <div class="between wrap">
+        <label for="paperTerms">论文关注词</label>
+        ${toggle("paper.enabled", "订阅论文", paper.enabled)}
+      </div>
+      <div class="stack" id="paperKeywords" ${paper.enabled ? "" : "hidden"}>
+        <textarea id="paperTerms" data-rule="paper.any" rows="3" aria-describedby="termHint" placeholder="例如 界面热导，TCAD，MLIP">${esc(paper.any.join("，"))}</textarea>
+        <p id="termHint" class="fine">逗号或换行分隔，命中任一词即可。留空时不限关注词。</p>
+        ${presetButtons("preset")}
+      </div>
+      <div class="row wrap subscription-time">
+        <label class="row">每期论文上限<input type="number" required min="1" max="30" data-rule="paper.limit" value="${paper.limit}"></label>
+        ${toggle("daily", "每日晨报", p.daily)}
+        <label class="row">北京时间<input type="time" required data-rule="time" value="${p.time}"></label>
+        <span class="fine">${db.jobs ? "定时生成需保持研讯运行" : "本机定时生成未开启"}</span>
+      </div>
+    </div>
+    <div class="sheet subscription-options">
+      <details id="paperFilters" ${paper.enabled ? "" : "hidden"}>
+        <summary>论文筛选与来源<small>${paperSummary(paper)}</small></summary>
+        ${topicFields("paper", paper, true)}
+      </details>
+      <details id="otherSubscriptions">
+        <summary>${db.modules.weekly ? "AI 新闻与每周回顾" : "AI 新闻"}<small>${otherSummary(p)}</small></summary>
+        <div class="stack">
+          ${topicPanel("ai", p.topics.ai)}
+          ${db.modules.weekly ? `<div class="fields">${weeklyFields(p)}</div>` : ""}
+        </div>
+      </details>
+      ${optionalServices(p)}
+    </div>`;
+}
+
+function paperSummary(paper) {
+  const limits = [["must", "必含"], ["exclude", "排除"], ["sources", "来源"]]
+    .filter(([key]) => paper[key].length)
+    .map(([key, name]) => `${name} ${paper[key].length}`);
+  if (paper.preprints) limits.push("含预印本");
+  if (paper.clues) limits.push("含公众号线索");
+  return limits.join(" · ") || "不限期刊";
+}
+
+function otherSummary(p) {
+  const active = [];
+  if (p.topics.ai.enabled) active.push("已订阅 AI 新闻");
+  if (db.modules.weekly && p.weekly) active.push("已开启周报");
+  return active.join(" · ") || "未开启";
+}
+
+function teamSettings(p) {
+  return `${heading("订阅设置", "用逗号或换行分隔多个关键词。英文短词按完整词匹配。", db.user.admin ? scopeSwitch() : "", "PREFERENCES")}
     <div class="hint">${team ? "正在编辑全组的公共推荐，不能使用成员私有资料。" : "仅影响你的个人晨报。新设置可先预览匹配效果，再保存。"}</div>
-    ${llmPanel()}
-    ${websearchPanel()}
-    ${
-      team
-        ? ""
-        : `<div class="sheet stack">
+    ${llmPanel()}${websearchPanel()}
+    ${team ? "" : `<div class="sheet stack">
       <div class="between sheet-head wrap">
         <h2>研究画像与智能精筛</h2>
         ${btn("fillProfile", "填入材料计算 / MLFF 模板", "", "text-link")}
@@ -1329,84 +2759,90 @@ function settings() {
       <p class="hint">开启后，系统会先从高校新闻/媒体检索、公众号推文、顶刊与 arXiv 四路均衡召回，再由你的个人大模型按质量自主决定当日篇数（宁缺毋滥，不受下方固定条数限制），并生成「梗概 + 亮点 + 取舍说明」。</p>
       ${toggle("smart_curate", "启用大模型智能精筛与跨天去重", p.smart_curate !== false)}
       <label>研究方向与筛选准则<textarea class="profile-textarea" rows="4" data-rule="profile" placeholder="${esc(db.defaultProfile || "")}">${esc(p.profile || "")}</textarea></label>
-    </div>`
-    }
-
+    </div>`}
     <div class="sheet stack">
       <div class="sheet-head"><h2>推送时间</h2></div>
       <div class="fields">
         ${toggle("daily", "每日晨报", p.daily)}
         <label>北京时间<input type="time" data-rule="time" value="${p.time}"></label>
-        ${
-          db.modules.weekly
-            ? `${toggle("weekly", "每周推送", p.weekly)}<div class="row"><select aria-label="每周几" data-rule="week_day">${Array.from(
-                "一二三四五六日",
-              )
-                .map(
-                  (d, i) => `<option value="${i}" ${i === p.week_day ? "selected" : ""}>周${d}</option>`,
-                )
-                .join(
-                  "",
-                )}</select><input aria-label="周报时间" data-rule="week_time" type="time" value="${p.week_time}"></div>`
-            : ""
-        }
-        ${db.modules.weekly && db.modules.summary ? toggle("week_ai", "每周将条目标题、摘要和操作交给模型归纳", p.week_ai) : ""}
+        ${db.modules.weekly ? weeklyFields(p) : ""}
         ${team ? "" : toggle("skip_group", "跳过已成功群推的条目", p.skip_group)}
         ${!team && !db.demo && db.modules.favorites ? toggle("cards", "个人晨报每个板块首条用收藏卡片发送", p.cards) : ""}
       </div>
       <p class="hint">${p.daily ? deliveryLabel(team) : "每日晨报已暂停"}。本机需在预定时间保持运行。错过后只补网页存档。</p>
     </div>
+    ${topicList().map((t) => topicPanel(t, p.topics[t])).join("")}`;
+}
 
-    ${topicList()
-      .map((t) => {
-        const q = p.topics[t];
-        return `<div class="sheet">
-          <div class="between ${q.enabled ? "sheet-head" : ""}">
-            <h2 class="row"><span class="swatch topic-bg-${t}"></span>${titles[t]}</h2>
-            ${toggle(t + ".enabled", "订阅此板块", q.enabled)}
-          </div>
-          <div class="fields" ${q.enabled ? "" : "hidden"}>
-            ${[
-              [
-                "any",
-                "关注词 · 任一命中",
-                t === "paper" ? "MLFF，DFT，分子动力学" : "编程，智能体",
-              ],
-              ["must", "必须全部包含", "可留空"],
-              ["exclude", "排除词 · 优先过滤", "如 广告，招聘"],
-              ["sources", "限定期刊或来源", "留空包含全部来源"],
-            ]
-              .map(
-                ([f, l, ph]) =>
-                  `<label>${l}<input data-rule="${t}.${f}" placeholder="${ph}" value="${esc(q[f].join("，"))}"></label>`,
-              )
-              .join("")}
-            <div class="source-picks wide">${db.sources
-              .filter((v) => v.topic === t)
-              .map((v) =>
-                btn(
-                  "source:" + v.code,
-                  (q.sources.includes(v.name) ? "✓ " : "+ ") + v.name,
-                  "",
-                  "pick-btn " + (q.sources.includes(v.name) ? "active" : ""),
-                ),
-              )
-              .join("")}</div>
-            <label>每期最多条数<input type="number" min="1" max="30" data-rule="${t}.limit" value="${q.limit}"></label>
-            <div class="stack compact-toggles">${toggle(t + ".clues", "收录公众号线索", q.clues)}${t === "paper" ? toggle(t + ".preprints", "包含预印本", q.preprints) : ""}</div>
-          </div>
-        </div>`;
-      })
-      .join("")}
+function weeklyFields(p) {
+  const days = Array.from("一二三四五六日", (d, i) =>
+    `<option value="${i}" ${i === p.week_day ? "selected" : ""}>周${d}</option>`).join("");
+  return `${toggle("weekly", personalMode ? "每周回顾" : "每周推送", p.weekly)}
+    <div class="row"><select aria-label="每周几" data-rule="week_day">${days}</select>
+      <input aria-label="周报时间" data-rule="week_time" type="time" required value="${p.week_time}"></div>
+    ${db.modules.summary ? toggle("week_ai", "每周将条目标题、摘要和操作交给模型归纳", p.week_ai) : ""}`;
+}
 
-    <div class="sheet between foot">
-      <span class="fine desk-only">${team ? "当前编辑：群推荐规则" : "当前编辑：个人订阅规则"}</span>
-      <div class="row">${btn("simulate", "预览匹配", "", "btn ghost")}${btn("saveRules", "保存设置", "", "btn primary")}</div>
+function topicPanel(t, q) {
+  return `<div class="${personalMode ? "stack" : "sheet"}">
+    <div class="between${!personalMode && q.enabled ? " sheet-head" : ""}">
+      <h2 class="row"><span class="swatch topic-bg-${t}"></span>${titles[t]}</h2>
+      ${toggle(t + ".enabled", "订阅此板块", q.enabled)}
     </div>
-  </section>`;
+    ${topicFields(t, q)}
+  </div>`;
+}
+
+function topicFields(t, q, advanced = false) {
+  const fields = [
+    ["must", "必须全部包含", "可留空"],
+    ["exclude", "排除词 · 优先过滤", "如 广告，招聘"],
+    ["sources", "限定期刊或来源", "留空包含全部来源"],
+  ];
+  if (!advanced) fields.unshift(["any", "关注词 · 任一命中", t === "paper" ? "MLFF，DFT，分子动力学" : "编程，智能体"]);
+  return `<div class="fields" id="${t}Fields" ${q.enabled ? "" : "hidden"}>
+    ${fields.map(([f, label, ph]) =>
+      `<label>${label}${personalMode && f === "any"
+        ? `<textarea data-rule="${t}.${f}" placeholder="${ph}" rows="3">${esc(q[f].join("，"))}</textarea>`
+        : `<input data-rule="${t}.${f}" placeholder="${ph}" value="${esc(q[f].join("，"))}">`}</label>`).join("")}
+    <div class="stack compact-toggles">${toggle(t + ".clues", "收录公众号线索", q.clues)}${t === "paper" ? toggle(t + ".preprints", "包含预印本", q.preprints) : ""}</div>
+    ${advanced ? "" : `<label>每期最多条数<input type="number" required min="1" max="30" data-rule="${t}.limit" value="${q.limit}"></label>`}
+    <div class="source-picks wide">${db.sources.filter((v) => v.topic === t).map((v) => {
+      const on = q.sources.includes(v.name);
+      return `<button type="button" data-act="source:${esc(v.code)}" aria-pressed="${on}" class="pick-btn${on ? " active" : ""}">${on ? "✓ " : "+ "}${esc(v.name)}</button>`;
+    }).join("")}</div>
+  </div>`;
+}
+
+function showSourcePicks(t) {
+  for (const button of $$(`#${t}Fields .source-picks button`)) {
+    const source = db.sources.find((v) => v.code === button.dataset.act.split(":")[1]);
+    const on = draft.topics[t].sources.includes(source.name);
+    button.setAttribute("aria-pressed", String(on));
+    button.classList.toggle("active", on);
+    button.textContent = (on ? "✓ " : "+ ") + source.name;
+  }
+}
+
+function optionalServices(p) {
+  const configured = [];
+  if (db.llm?.configured) configured.push("模型已配置");
+  if (db.websearch?.configured) configured.push("搜索已配置");
+  return `<details class="personal-services" ${$("#page .personal-services")?.open ? "open" : ""}>
+      <summary>模型解读与联网搜索<small>${configured.join(" · ") || "可选服务"}</small></summary>
+      <div class="stack">
+        <p class="hint">关键词筛选、收藏和周报无需 API Key。以下服务单独保存，启用后会向相应服务商发送检索词或论文内容。</p>
+        ${llmPanel()}
+        ${toggle("smart_curate", "允许按研究方向调用模型筛选文献", Boolean(p.smart_curate))}
+        <label>研究方向与筛选准则<textarea class="profile-textarea" rows="4" maxlength="1200" data-rule="profile" placeholder="${esc(db.defaultProfile || "")}">${esc(p.profile || "")}</textarea></label>
+        <p class="fine">筛选和研究方向随「保存设置」生效。自动筛选还需在模型配置中开启每日解读。模型精筛会自行选择篇数。</p>
+        ${websearchPanel()}
+      </div>
+    </details>`;
 }
 
 function scopeSwitch() {
+  if (personalMode) return "";
   return `<div class="scope-switch" role="group" aria-label="范围切换">${btn("scope:mine", "个人", "", "scope-btn " + (!team ? "active" : ""))}${btn("scope:team", "课题组", "", "scope-btn " + (team ? "active" : ""))}</div>`;
 }
 
@@ -1416,12 +2852,12 @@ function weekly() {
   return `<section class="stack reader">
     ${heading(
       team ? "课题组周报" : "我的周报",
-      `${w.start} 至 ${w.end} · ${team ? "仅统计公开分享" : "按收藏和分享时间归档"}`,
+      `${w.start} 至 ${w.end} · ${personalMode ? "按收藏、想读和已读标记时间归档" : team ? "仅统计公开分享" : "按收藏和分享时间归档"}`,
       scopeSwitch(),
       "WEEKLY DIGEST",
     )}
     <div class="week-summary">
-      ${Object.keys(titles)
+      ${(personalMode ? topicList() : Object.keys(titles))
         .map(
           (t) =>
             `<div class="week-stat"><span class="rubric topic-${t}">${titles[t]}</span><strong class="week-num">${String(w.counts[t] || 0).padStart(2, "0")}</strong></div>`,
@@ -1429,7 +2865,7 @@ function weekly() {
         .join("")}
     </div>
     <div class="between wrap week-bar">
-      <h2>近七天收录 · ${w.entries.length} 篇</h2>
+      <h2>近七天${personalMode ? "标记" : "收录"} · ${w.entries.length} 篇</h2>
       <div class="row">${db.modules.summary || (!team && db.llm?.configured) ? btn("analysis", "AI 归纳", "star", "btn ghost") : ""}${btn("export", "导出 Markdown", "down", "btn ghost")}</div>
     </div>
     ${
@@ -1445,8 +2881,8 @@ function weekly() {
             )
             .join("")
         : empty(
-            "本周还没有" + (team ? "公开分享" : "分享或收藏"),
-            btn("go:library", "浏览全部资讯", "", "btn ghost"),
+            "本周还没有" + (personalMode ? "收藏、想读或已读记录" : team ? "公开分享" : "分享或收藏"),
+            btn("go:library", personalMode ? "浏览文献库" : "浏览全部资讯", "", "btn ghost"),
           )
     }
   </section>`;
@@ -1505,17 +2941,18 @@ function adminPage() {
     delivery: "真实投递",
   };
   return `<section class="stack settings">
-    ${heading(
+    ${personalMode ? heading("信息源", "同步已开启的来源。关闭来源会保留已收录的文献。", "", "SOURCES") : heading(
       "管理后台",
       db.demo ? "本机演示 · 两位虚拟成员的资料仅供体验" : "仅管理公共来源、成员访问和群推荐",
       btn("groupPrefs", "群推荐设置", "prefs", "btn ghost"),
       "ADMINISTRATION",
     )}
-    ${wecomPanel()}
+    ${personalMode ? "" : wecomPanel()}
     <div class="sheet">
-      <div class="between sheet-head wrap"><h2>信息源同步</h2>${btn("refresh", db.refreshing ? "同步中…" : "同步已开启来源", "sync", "btn primary")}</div>
+      <div class="between sheet-head wrap"><h2>信息源同步</h2>${personalMode ? refreshButton(true) : btn("refresh", db.refreshing ? "同步中…" : "同步已开启来源", "sync", "btn primary")}</div>
       <div class="source-list">
         ${db.sources
+          .filter((v) => !personalMode || db.modules[v.topic])
           .map((v) => {
             const h = db.health.find((x) => x.code === v.code);
             return `<div class="source between">
@@ -1534,6 +2971,7 @@ function adminPage() {
       </div>
     </div>
 
+    ${personalMode ? "" : `
     <div class="sheet stack">
       <div class="sheet-head"><h2>功能开关</h2></div>
       <div class="fields">${Object.entries(features)
@@ -1554,11 +2992,37 @@ function adminPage() {
           )
           .join("")}
       </div>
-    </div>
+    </div>`}
   </section>`;
 }
 
-function detail(id, g) {
+function projectAssignment(o) {
+  if (!isPaper(o) || !db.projects?.length) return "";
+  const auto = o.projectManual ? "恢复自动归类" : "自动 · " + projectName(o.projectId);
+  return `<label class="between project-assignment">科研项目
+    <select id="paperProject" data-doc="${o.id}" class="inline-select">
+      <option value="">${esc(auto)}</option>${projectOptions(o.projectManual ? String(o.projectId) : "")}
+    </select>
+  </label>`;
+}
+
+function relevance(o) {
+  const issue = activeEdition || (db.today?.entries.length ? db.today : null);
+  const exploration = view === "home" && !term && (issue?.entries || db.personal).find((p) => p.id === o.id)?.exploration;
+  const reasons = (exploration ? `<div class="learning-match">${tag("探索推荐")} ${esc(exploration)}</div>` : "") +
+    feedbackReason(o.feedback) + feedbackReason(o.semantic, "语义推荐") + feedbackReason(o.adaptive, "自动调权") +
+    (o.learning?.length ? `<div class="learning-match">${tag("Zotero 学习", "ok")} ${o.learning.map(esc).join(" · ")}</div>` : "");
+  const basis = db.personal.find((p) => p.id === o.id)?.basis || db.rejected[o.id] || "未入选";
+  return `<details class="recommendation-reasons"><summary>查看推荐依据</summary>
+    <p class="fine">当前订阅 · ${esc(basis)}</p>${reasons}</details>`;
+}
+
+function ruleReason(o, g) {
+  if (g) return "群推荐规则 · " + (o.reason || "公开分享");
+  return "个人规则 · " + (db.personal.find((a) => a.id === o.id)?.reason || db.rejected[o.id] || "未入选");
+}
+
+function detail(id, g, recheck = true) {
   const o = g
     ? [...db.group, ...db.board, ...(team && weekData ? weekData.entries : [])].find((i) => i.id === +id)
     : get(id);
@@ -1581,20 +3045,26 @@ function detail(id, g) {
       ${o.doi ? `<div class="detail-doi">DOI　<span>${esc(o.doi)}</span></div>` : ""}
       ${o.tags.length ? `<div class="detail-tags sub">${o.tags.map(esc).join(" · ")}</div>` : ""}
     </div>
+    ${personalMode ? `<section class="reading-status">
+      ${isPaper(o) ? `<div class="between wrap reading-actions"><strong>阅读标记</strong>${saveButton(o, true)}</div>${ratingRow(o)}` : ""}
+      <div id="paperRecommendation">${projectAssignment(o)}${relevance(o)}</div>
+      <div id="readingStatus" data-doc="${o.id}" aria-live="polite">${readingDetail(o)}</div>
+      ${openAccessRow(o)}
+    </section>` : ""}
     ${
-      o.image
+      o.image && !isPdfUrl(o.image)
         ? `<figure class="detail-cover"><img src="${esc(o.image)}" alt="" referrerpolicy="no-referrer" loading="lazy" onerror="this.parentElement.hidden=true"></figure>`
         : ""
     }
     <div class="detail-prose-block">
       <div class="between wrap">
         <div class="detail-rubric">${o.generated ? "AI 解读 · " : ""}${esc(o.evidence)}</div>
-        ${(o.excerpt && (o.type !== "paper" || o.evidence === "论文摘要")) || (o.type === "paper" && o.doi) ? btn("aiSummary:" + o.id + ":" + (g ? 1 : 0), o.generated ? "重新解读" : "AI 解读", "star", "text-link") : ""}
+        ${summaryButton(o, g)}
       </div>
       ${renderSummary(o.summary || o.excerpt || "暂无摘要。请通过原文核实研究结论。", "detail")}
     </div>
     ${o.summary && o.excerpt ? `<details class="excerpt-fold"><summary>查看原始摘录</summary><p class="detail">${esc(o.excerpt)}</p></details>` : ""}
-    <div class="hint">${g ? "群推荐规则" : "个人规则"} · ${esc(g ? o.reason || "公开分享" : db.personal.find((a) => a.id === o.id)?.reason || db.rejected[o.id] || "未入选")}</div>
+    ${personalMode ? "" : `<div class="hint">${esc(ruleReason(o, g))}</div>`}
     ${o.type === "clue" ? `<div class="clue-box"><p class="sub">公众号报道仅作线索。确认题名和作者后，可关联一篇或多篇论文。</p>${btn("lookup:" + o.id, "核对并关联 DOI", "search", "btn ghost")}</div>` : ""}
     ${
       o.links.length
@@ -1608,16 +3078,256 @@ function detail(id, g) {
     ${
       moreSources.length
         ? `<div class="origins-list">${moreSources
-            .map((x) => ext(x.url, x.name + (x.private ? " · 私人来源" : "")))
+            .map((x) => ext(x.url, x.name + (x.private ? " · 私人来源" : ""), o))
             .join("")}</div>`
         : ""
     }
     ${o.wx && !g ? btn((o.blocked ? "wxRestore:" : "wxHide:") + o.id, o.blocked ? "恢复这篇文章" : "标为广告", "", "text-link") : ""}
     <div class="modal-foot between wrap">
-      <div class="row">${saveButton(o)}${btn("share:" + o.id, "分享到课题组", "shared", "btn ghost")}</div>
-      ${ext(o.url, "阅读原文")}
+      <div class="row wrap">
+        ${isPaper(o) ? "" : saveButton(o)}${shareButton(o, "分享到课题组", "btn ghost")}
+        ${personalMode && o.type === "paper" ? btn("ablesciHelp:" + o.id, "科研通求助", "ablesci", "btn ghost") : ""}
+        ${personalMode ? btn("exportNote:" + o.id, "导出笔记", "down", "btn ghost") : ""}
+      </div>
+      ${ext(o.url, "阅读原文", o)}
     </div>`,
   );
+  if (personalMode) {
+    if ($("#paperAccess")) bindPaperAccess(o);
+    if (recheck) checkReading([o.id]);
+  }
+}
+
+const ablesciUrls = {
+  checkin: "https://www.ablesci.com/",
+  mine: "https://www.ablesci.com/my/assist-my",
+  create: "https://www.ablesci.com/assist/create",
+};
+const requestLabels = { pending: "待求助", posted: "已发布", received: "已获取" };
+
+function ablesciLink(key, label, cls = "btn ghost", copyId = null) {
+  // Keep the native external link independent of clipboard access. No metadata goes in the URL.
+  return `<a class="${cls}" data-ablesci="${key}" ${copyId ? `data-act="ablesciPublish:${copyId}"` : ""}
+    href="${ablesciUrls[key]}" target="_blank" rel="noopener noreferrer">${label}${icon("up")}</a>`;
+}
+
+function ablesciCheckin() {
+  const state = db.ablesci;
+  return `<section class="ablesci-checkin between wrap" aria-label="科研通签到">
+    <div class="row wrap">
+      ${ablesciLink("checkin", "去科研通签到", "text-link")}
+      <span class="fine">登录后，点击首页右侧「今日打卡签到」。</span>
+    </div>
+    <div class="row wrap">
+      ${state ? `<span class="mono-date">${esc(state.today)}</span>
+        ${state.checked ? tag("已标记签到", "ok") : ""}
+        ${btn("ablesciCheckin", state.checked ? "撤销标记" : "标记今日已签", "", "text-link")}`
+        : btn("go:ablesci", "查看签到记录", "", "text-link")}
+    </div>
+  </section>`;
+}
+
+// A tray window can stay open overnight. Only replace the check-in strip, preserving drafts and dialogs.
+let checkingAblesciDay = false;
+async function refreshAblesciDay() {
+  const state = db?.ablesci;
+  if (!state || checkingAblesciDay || document.hidden || !$(".ablesci-checkin")) return;
+  if (state.today === new Date().toLocaleDateString("sv-SE", { timeZone: "Asia/Shanghai" })) return;
+  checkingAblesciDay = true;
+  try {
+    const next = await api("ablesci");
+    if (db.ablesci !== state) return;
+    db.ablesci = next;
+    const bar = $(".ablesci-checkin");
+    if (bar) bar.outerHTML = ablesciCheckin();
+  } catch (err) {
+    if ($(".ablesci-checkin")) toast(err.message);
+  } finally {
+    checkingAblesciDay = false;
+  }
+}
+
+window.addEventListener("focus", refreshAblesciDay);
+document.addEventListener("visibilitychange", refreshAblesciDay);
+
+function requestControls(id, state) {
+  const set = (value, label) => btn("ablesciState:" + id + ":" + value, label, "", "text-link");
+  return `<div class="row wrap ablesci-marks">
+    ${state ? tag(requestLabels[state], state === "received" ? "ok" : state === "posted" ? "warn" : "") : ""}
+    ${state !== "pending" ? set("pending", state ? "标为待求助" : "加入待求助") : ""}
+    ${state !== "posted" ? set("posted", "标为已发布") : ""}
+    ${state !== "received" ? set("received", "标为已获取") : ""}
+    ${state ? set("remove", "移出清单") : ""}
+  </div>`;
+}
+
+function ablesciPage() {
+  const rows = db.ablesci.items;
+  const tools = ablesciLink("mine", "我的求助") + ablesciLink("create", "发布求助", "btn primary");
+  return `<section class="stack settings">
+    ${heading("科研通", "签到和求助均在官网完成。下方标记由你手动维护，只保存在本机。", tools, "ABLESCI")}
+    ${ablesciCheckin()}
+    <div class="sheet" id="ablesciList">
+      <div class="between wrap sheet-head"><h2>本地求助清单 · ${rows.length}</h2>
+        ${btn("go:library", "从文献库选择", "library", "text-link")}
+      </div>
+      ${rows.map(({ doc, state, updated }) => {
+        const item = get(doc);
+        return `<article class="ablesci-entry">
+          ${item ? btn("ablesciHelp:" + doc, item.title, "", "titlebtn entry-title-btn")
+            : `<strong>条目 R${Number(doc)} 暂不可用</strong>`}
+          <div class="between wrap">
+            <small>${item?.doi ? "DOI " + esc(item.doi) + " · " : ""}${date(updated)} 更新</small>
+            ${item ? requestControls(doc, state) : btn("ablesciState:" + doc + ":remove", "移出清单", "", "text-link")}
+          </div>
+        </article>`;
+      }).join("") || empty("清单为空。在论文详情点击「科研通求助」，即可加入待求助清单。")}
+    </div>
+  </section>`;
+}
+
+function ablesciDialog(o) {
+  if (!o || o.type !== "paper") return;
+  const state = db.ablesci?.items.find((row) => row.doc === o.id)?.state;
+  const year = String(o.date || "").match(/^\d{4}/)?.[0];
+  const meta = [o.authors, o.journal || o.source, year].filter(Boolean).join(" · ");
+  const citation = [o.title, meta, o.doi && "DOI " + o.doi].filter(Boolean).join("\n");
+  const done = state === "posted" || state === "received";
+  show("科研通求助", `<section id="ablesciDialog" class="stack">
+    <div class="detail-meta-block">
+      <h3 class="detail-title">${esc(o.title)}</h3>
+      <p class="sub">${esc(meta)}</p>
+      ${o.doi ? `<label>DOI<input id="ablesciQuery" readonly value="${esc(o.doi)}"></label>`
+        : `<label>未收录 DOI，可用原题求助<textarea id="ablesciQuery" readonly rows="2">${esc(o.title)}</textarea></label>`}
+      <textarea id="ablesciCitation" aria-label="完整题录" hidden readonly rows="4">${esc(citation)}</textarea>
+      <div class="row wrap">${btn("ablesciCopy", "复制完整题录", "paper", "text-link")}
+        <span class="fine" id="ablesciCopyStatus" role="status"></span></div>
+    </div>
+    <p class="hint">${done
+      ? `本机已标记「${requestLabels[state]}」。请先查看「我的求助」，避免重复发布。`
+      : "在科研通发布页粘贴检索内容，核对文献信息及悬赏后自行发布。发布后请回来标记。"}
+    </p>
+    <div class="row wrap">
+      ${done ? ablesciLink("mine", "我的求助", "btn primary")
+        : ablesciLink("create", o.doi ? "复制 DOI 并去求助" : "复制原题并去求助", "btn primary", o.id)}
+    </div>
+    <div class="modal-foot between wrap"><span class="fine">本地清单</span>${requestControls(o.id, state)}</div>
+  </section>`, "ABLESCI");
+}
+
+async function copyForAblesci(citation) {
+  const field = $(citation ? "#ablesciCitation" : "#ablesciQuery");
+  const status = $("#ablesciCopyStatus");
+  try {
+    await navigator.clipboard.writeText(field.value);
+    status.textContent = citation ? "已复制完整题录" : "已复制，请在官网粘贴";
+  } catch {
+    if (!modal.open || !field.isConnected) return;
+    field.hidden = false;
+    field.focus();
+    field.select();
+    status.textContent = "剪贴板不可用，请按 Ctrl+C 手动复制";
+  }
+}
+
+const zoteroSaving = new Set();
+
+function zoteroDialog(o) {
+  if (!o || !personalMode) return;
+  if (zoteroSaving.has(o.id)) return toast("这篇论文正在添加，请稍后再检查");
+  show(
+    "添加到 Zotero",
+    `<section id="zoteroPanel" class="stack">
+      <h3 class="detail-title">${esc(o.title)}</h3>
+      <div id="zoteroInfo" class="stack"></div>
+      <p class="hint" id="zoteroStatus" role="status" aria-live="polite"></p>
+      <div class="modal-foot wrap"></div>
+    </section>`,
+    "ZOTERO",
+  );
+  const panel = $("#zoteroPanel");
+  const info = $("#zoteroInfo");
+  const status = $("#zoteroStatus");
+  const actions = panel.querySelector(".modal-foot");
+  const path = "zotero/" + o.id;
+  let result;
+
+  function render(record) {
+    result = record;
+    panel.querySelector("h3").textContent = result.title || o.title;
+    if (result.state === "ready") {
+      info.innerHTML = `<p class="sub">${esc(result.type)} · DOI　${esc(result.doi || "未提供")}</p>
+        <label>保存到分类<select id="zoteroCollection">${result.collections.map(({ key, name }) =>
+          `<option value="${esc(key)}" ${key === result.defaultKey ? "selected" : ""}>${esc(name)}</option>`,
+        ).join("")}</select></label>`;
+      status.textContent = "仅添加题录和可用的摘要，不包含 PDF 或个人笔记。确认后请留意 Zotero 的授权弹窗。";
+      actions.innerHTML = btn("zoteroSave", "确认添加", "plus", "btn primary");
+    } else if (result.state === "existing" || result.state === "saved") {
+      updateReading(o.id, { zotero: { ...result, state: "existing", pdf: null } });
+      info.innerHTML = `<p class="sub">所在位置　${esc(result.collection || "我的文库")}</p>`;
+      status.textContent = result.state === "existing"
+        ? "已在库中" + (result.matchedBy ? ` · 按${result.matchedBy}匹配` : "") + "，未重复添加。"
+        : "已添加到 Zotero。";
+      actions.innerHTML = btn("zoteroOpen", "在 Zotero 中查看", "up", "btn primary");
+    } else {
+      throw Error("未能确认条目状态，请重新检查。");
+    }
+  }
+
+  // Each request belongs to this panel. Closing it must leave other dialogs usable.
+  async function request(action) {
+    if (panel.hasAttribute("aria-busy")) return;
+    const active = () => modal.open && panel.isConnected;
+    const loading = {
+      zoteroRetry: "正在检查 Zotero 个人文库…",
+      zoteroSave: "正在添加题录。如需授权，请切换至 Zotero 确认。",
+      zoteroOpen: "正在打开 Zotero…",
+      zoteroRis: "正在准备 RIS 文件…",
+    };
+    panel.setAttribute("aria-busy", "true");
+    const controls = panel.querySelectorAll("button, select");
+    controls.forEach((el) => { el.disabled = true; });
+    status.classList.remove("error");
+    status.textContent = loading[action];
+    try {
+      if (action === "zoteroRis") {
+        const file = await api(path + "/ris");
+        if (!active()) return;
+        const filename = String(file.filename || "").replace(/[<>:"/\\|?*\x00-\x1f]/g, "_");
+        saveText(file.text, /\.ris$/i.test(filename) ? filename : "研讯-" + o.id + ".ris", "application/x-research-info-systems");
+        status.textContent = "已发起 RIS 下载。保存后可用 Zotero 导入。";
+      } else if (action === "zoteroOpen") {
+        await api("zotero/open/" + encodeURIComponent(result.key), {});
+        if (active()) status.textContent = "已请求 Zotero 显示这篇论文。";
+      } else {
+        const save = action === "zoteroSave";
+        if (save) zoteroSaving.add(o.id);
+        const record = save
+          ? await api(path + "/save", { collection: $("#zoteroCollection").value, preview: result.preview })
+          : await api(path + "/prepare", {});
+        if (active()) render(record);
+      }
+    } catch (err) {
+      if (!active()) return;
+      status.classList.add("error");
+      status.textContent = err.message;
+      // A failed save may have reached Zotero. Check for an existing item before retrying.
+      info.replaceChildren();
+      actions.innerHTML = btn("zoteroRetry", "重新检查", "sync", "btn primary") + btn("zoteroRis", "下载 RIS", "down", "btn ghost");
+    } finally {
+      if (action === "zoteroSave") zoteroSaving.delete(o.id);
+      panel.removeAttribute("aria-busy");
+      controls.forEach((el) => { el.disabled = false; });
+    }
+  }
+
+  panel.addEventListener("click", (e) => {
+    const button = e.target.closest("button[data-act]");
+    if (!button) return;
+    e.stopPropagation();
+    request(button.dataset.act);
+  });
+  request("zoteroRetry");
 }
 
 function importDialog() {
@@ -1645,7 +3355,7 @@ function submitDialog() {
       <div class="stack compact-toggles">
         <label class="check-row"><input name="clue" type="checkbox"><span>公众号或待核实线索</span></label>
         <label class="check-row"><input name="preprint" type="checkbox"><span>预印本</span></label>
-        <label class="check-row"><input name="public" type="checkbox"><span>向课题组公开本次填写的全部内容</span></label>
+        ${personalMode ? "" : `<label class="check-row"><input name="public" type="checkbox"><span>向课题组公开本次填写的全部内容</span></label>`}
       </div>
       <div class="modal-foot between wrap">${btn("lookup:0", "从 Crossref 核对 DOI", "search", "text-link")}<button class="btn primary">保存内容</button></div>
     </form>`,
@@ -1656,12 +3366,12 @@ function submitDialog() {
 function preview() {
   show(
     "当前订阅预览",
-    `<div class="hint">计划时间 ${db.rules.time} · ${db.rules.daily ? "已订阅" : "已暂停"}。这里展示当前规则的候选内容，正式投递还会排除已发送条目。</div>
+    `<div class="hint">计划时间 ${db.rules.time} · ${db.rules.daily ? "已订阅" : "已暂停"}。这里展示当前规则的候选内容，${personalMode ? "存档可在「往期存档」中查看。" : "正式投递还会排除已发送条目。"}</div>
     <div class="compact-list">${
       mine()
         .map(
           (o) =>
-            `<div class="compact"><div class="compact-meta">${rubric(o.topic)}<span class="mono-code">${esc(o.code)}</span></div><strong class="compact-title">${esc(o.headline || o.title)}</strong><p class="sub">${esc(o.summary || (o.excerpt || "").slice(0, 260) || "仅题录")}</p><div class="between wrap"><small>${esc(o.reason)}</small>${ext(o.url, "原文")}</div></div>`,
+            `<div class="compact"><div class="compact-meta">${rubric(o.topic)}<span class="mono-code">${esc(o.code)}</span></div><strong class="compact-title">${esc(o.headline || o.title)}</strong><p class="sub">${esc(o.summary || (o.excerpt || "").slice(0, 260) || "仅题录")}</p><div class="between wrap"><small>${esc(o.reason)}</small>${ext(o.url, "原文", o)}</div></div>`,
         )
         .join("") || empty("无匹配内容")
     }</div>`,
@@ -1692,16 +3402,16 @@ function download() {
         ...w.entries
           .filter((x) => x.topic === t)
           .map((x) =>
-            [x.title, (x.actions || []).join(" / "), x.summary || x.excerpt, x.url].join("\n\n"),
+            [x.title, (x.actions || []).join(" / "), x.summary || x.excerpt, canLink(x.url, x) ? x.url : ""].join("\n\n"),
           ),
       ]),
   ].join("\n\n");
-  saveMarkdown(md, "weekly-" + w.end + ".md");
+  saveText(md, "weekly-" + w.end + ".md");
 }
 
-function saveMarkdown(md, filename) {
+function saveText(text, filename, type = "text/markdown") {
   const a = document.createElement("a");
-  a.href = URL.createObjectURL(new Blob([md], { type: "text/markdown" }));
+  a.href = URL.createObjectURL(new Blob([text], { type }));
   a.download = filename;
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 500);
@@ -1719,6 +3429,9 @@ function drawer(open) {
 
 matchMedia("(max-width: 860px)").addEventListener("change", () => {
   if ($(".drawer.open")) drawer(false);
+  closeBriefTools();
+  const toc = $(".personal .magazine-toc details");
+  if (toc) toc.open = !matchMedia("(max-width: 860px)").matches;
 });
 
 async function openIssue(action) {
@@ -1754,11 +3467,11 @@ async function openIssue(action) {
           safe(reason(x)),
           safe(note(x)),
         );
-        if (x.url) sections.push("<" + x.url + ">");
+        if (canLink(x.url, x)) sections.push("<" + x.url + ">");
       }
     }
     if (!report.entries.length) sections.push("本期没有可见条目。");
-    saveMarkdown(sections.join("\n\n"), scope + "-" + kind + "-" + day + ".md");
+    saveText(sections.join("\n\n"), scope + "-" + kind + "-" + day + ".md");
     return;
   }
   show(
@@ -1773,7 +3486,7 @@ async function openIssue(action) {
       <div class="compact-meta">${rubric(x.topic)} <span class="mono-code">${esc(x.code)}</span> ${esc(source(x))}</div>
       <h3 class="compact-title">${esc(x.headline || x.title)}</h3>
       <p class="detail">${esc(note(x))}</p>
-      <div class="between wrap"><small>${esc(reason(x))}</small><div class="row">${ext(x.url)}${get(x.id) ? saveButton(x) : ""}</div></div>
+      <div class="between wrap"><small>${esc(reason(x))}</small><div class="row wrap">${ext(x.url)}${isPaper(get(x.id)) ? btn("detail:" + x.id, "完整档案", "", "text-link") : ""}${get(x.id) ? saveButton(x) : ""}</div></div>
     </article>`,
         )
         .join("") || empty("本期没有可见条目")
@@ -1817,8 +3530,65 @@ function renderWechrssModal(st) {
   }
 }
 
+async function markPaper(o, action, button, rating) {
+  const id = o.id;
+  if (pdfJobs.has(id)) return toast("这篇论文的文件操作仍在进行，请稍候。");
+  if (o.activity.dismiss && !["save", "restore"].includes(action)) return toast("请先恢复这篇论文");
+  if (action === "rating" && (!o.activity.read || rating === o.rating)) return;
+  const undo = ["save", "want", "read"].includes(action) && !!o.activity[action];
+  const verb = undo ? (action === "save" ? "unsave" : "unmark") : action;
+  let path = "item/" + id + "/" + verb;
+  if (o.rating && (verb === "want" || verb === "unmark")) {
+    const change = verb === "want" ? "改为想读" : "取消已读";
+    if (!confirm(`${change}会清除你给这篇论文的 ${o.rating} 星评价。确认${change}吗？`)) return;
+    path += "?clear_rating=" + o.rating;
+  }
+  const inDialog = modal.contains(button);
+  const inDetail = button.closest(".reading-status");
+  const access = $("#paperAccess");
+  const scroll = modal.scrollTop;
+  if (access) access.inert = true;
+  try {
+    if (action === "rating") await api("reading/rating/" + id, { rating });
+    else await api(path, {});
+    if (view === "insights") invalidateInsights();
+    oaJobs.delete(id);
+    // If the refresh fails, an old snapshot must not leave PDF actions enabled.
+    if (action !== "save") delete o.activity.want;
+    try {
+      await reload();
+    } catch (err) {
+      if (modal.open) modal.close();
+      if ($("#page")) draw();
+      throw Error("标记已保存，请刷新页面以同步最新状态。" + err.message);
+    }
+    if (inDialog && modal.open && button.isConnected) {
+      if (inDetail) detail(id, false, false);
+      else button.closest(".paper-marks").outerHTML = saveButton(o);
+      modal.scrollTop = scroll;
+    }
+    const container = inDialog ? modal : root;
+    const next = action === "dismiss" ? "restore" : action === "restore" ? "dismiss" : action;
+    const target = action === "rating" ? `rating:${id}:${rating || 1}` : `${next}:${id}`;
+    const focus = container.querySelector(`[data-act="${target}"]`) ||
+      container.querySelector('.reading-tabs [aria-pressed="true"], [data-act="restoreList"]');
+    focus?.focus({ preventScroll: true });
+    toast(undo ? "已取消" + markLabels[action] : {
+      save: "已收藏",
+      want: "已标为想读，可在详情中选择获取全文",
+      read: "已读，后续不再推荐这篇论文",
+      dismiss: "已标为不感兴趣，可在「文献库 → 不感兴趣」恢复",
+      restore: "已取消不感兴趣",
+      rating: rating ? `已评价 ${rating} 星 · ${ratingLabels[rating]}` : "已清除评价",
+    }[action]);
+  } finally {
+    if (access) access.inert = false;
+  }
+}
+
 async function act(action, el) {
   const [a, id, extra] = action.split(":");
+  if (personalMode && view === "insights" && a.startsWith("insight")) return insightAction(a, id, el);
   if (a === "zoomCover") {
     if (id === "cover") {
       const items = mine();
@@ -1836,14 +3606,14 @@ async function act(action, el) {
       return;
     }
     const item = get(id);
-    if (!item?.image) return;
+    if (!item?.image || isPdfUrl(item.image)) return;
     show(
       item.headline || item.title,
       `<div class="lightbox-wrap">
         <img class="lightbox-img" src="${esc(item.image)}" alt="" referrerpolicy="no-referrer">
         <div class="modal-foot between wrap">
           <span class="fine">${esc(item.journal || item.source)} · ${shortDate(item.date)}</span>
-          ${ext(item.url, "阅读原文")}
+          ${ext(item.url, "阅读原文", item)}
         </div>
       </div>`,
       "COVER PREVIEW",
@@ -1852,6 +3622,11 @@ async function act(action, el) {
   }
   if (a === "scrollItem") {
     const target = $("#brief-item-" + id);
+    if (personalMode && matchMedia("(max-width: 860px)").matches) {
+      const toc = $(".magazine-toc details");
+      if (toc) toc.open = false;
+    }
+    target?.querySelector(".mag-title-btn")?.focus({ preventScroll: true });
     if (target) target.scrollIntoView({ behavior: "smooth", block: "start" });
     return;
   }
@@ -2020,25 +3795,83 @@ async function act(action, el) {
     return;
   }
   if (a === "issue" || a === "exportIssue") return openIssue(action);
+  if (personalMode && a === "ablesciCheckin") {
+    const { today, checked } = db.ablesci;
+    db.ablesci = await api("ablesci/checkin", { date: today, checked: !checked });
+    page();
+    return;
+  }
+  if (personalMode && a === "ablesciHelp") return ablesciDialog(get(id));
+  if (personalMode && (a === "ablesciCopy" || a === "ablesciPublish")) return copyForAblesci(a === "ablesciCopy");
+  if (personalMode && a === "ablesciState") {
+    db.ablesci = await api("ablesci/request/" + id, { state: extra });
+    if (view === "ablesci") page();
+    if (modal.open && el.isConnected) ablesciDialog(get(id));
+    toast(extra === "remove" ? "已从本地清单移出" : "本地已标记为「" + requestLabels[extra] + "」");
+    return;
+  }
+  if (personalMode && a === "zotero") return zoteroDialog(get(id));
+  if (personalMode && a === "projects") return projectDialog();
+  if (personalMode && a === "projectEdit") return projectEditor(+id);
+  if (personalMode && a === "projectPreset") {
+    const [name, , terms] = researchPresets[id];
+    const inputs = $("#projectForm").elements;
+    const previous = inputs.terms.value.trim();
+    if (previous && !researchPresets.some(([, , words]) => previous === words.join("，")) && !confirm("用预设替换当前归类关键词吗？")) return;
+    if (!inputs.name.value.trim() || researchPresets.some(([n]) => n === inputs.name.value)) inputs.name.value = name;
+    inputs.terms.value = terms.join("，");
+    inputs.name.focus();
+    return;
+  }
+  if (personalMode && a === "projectRemove") {
+    if (!confirm(`删除「${projectName(+id)}」？将解除该项目的手动归属，并按剩余项目重新归类。文献和阅读标记全部保留。`)) return;
+    return saveProject("projects/" + id + "/remove", {}, el, "项目已删除，已重新归类");
+  }
+  if (personalMode && a === "showAllProjects") {
+    projectFilter = "";
+    page();
+    $("#projectFilter")?.focus();
+    return;
+  }
+  if (personalMode && a === "learning") return learningDialog();
+  if (personalMode && a === "readingSettings") return readingSettings(id);
+  if (personalMode && (a === "readingCheck" || a === "readingRetry")) {
+    const ids = id ? [+id] : $$("#page [data-reading-id]").slice(0, 10).map((row) => +row.dataset.readingId);
+    if (!ids.length) return toast("当前筛选范围内没有可检查的文献");
+    checkReading(ids, el);
+    return;
+  }
+  if (personalMode && a === "readingOpen") {
+    const key = readingCache.get(+id)?.zotero?.key;
+    if (!key) return toast("请先重新检查收录状态");
+    await api("zotero/open/" + encodeURIComponent(key), {});
+    return;
+  }
+  if (personalMode && a === "readingNote") {
+    const result = await api("reading/note/" + id, {});
+    updateReading(+id, { note: { state: "found", name: result.name } });
+    if (modal.open && $("#readingStatus")?.dataset.doc === id) {
+      const message = result.state === "created" ? "已保存 " : "笔记已存在，保留原文 ";
+      toast(message + result.name + (result.opened ? "" : "，未能自动打开"));
+    }
+    return;
+  }
+  if (personalMode && a === "exportNote") {
+    const file = await api("reading/export/" + id);
+    if (el.isConnected && modal.open) saveText(file.text, file.filename);
+    return;
+  }
   if (a === "go" && ["home", "log", "library", "group", "admin", "wechat"].includes(id))
     db = await api("dashboard");
   if (a === "go") return go(id);
   if (a === "menu") return drawer(!$(".drawer.open"));
+  if (a === "briefTools") return toggleBriefTools(id);
   if (a === "closemenu") return drawer(false);
   if (a === "q") {
     const q = el?.dataset.q || "";
-    term = q;
-    limit = 15;
-    topic = "all";
-    feedMode = "all";
     const input = $("#search");
     if (input) input.value = q;
-    if (!["home", "library", "saved", "group", "shared"].includes(view)) {
-      view = "library";
-      team = false;
-      draft = null;
-    }
-    page();
+    searchLibrary(q);
     window.scrollTo({ top: 0, behavior: "instant" });
     return;
   }
@@ -2056,6 +3889,18 @@ async function act(action, el) {
     page();
     return;
   }
+  if (a === "restoreList") {
+    projectFilter = "";
+    return go("library", "dismiss");
+  }
+  if (a === "readingTab") {
+    readingTab = id;
+    topic = feedMode = "all";
+    limit = 15;
+    page();
+    $('.reading-tabs [aria-pressed="true"]').focus({ preventScroll: true });
+    return;
+  }
   if (a === "board") {
     feedMode = id;
     limit = 15;
@@ -2068,6 +3913,7 @@ async function act(action, el) {
     limit = 15;
     page();
     const filter = $(".filter-bar");
+    if (!filter) return;
     if (
       filter.getBoundingClientRect().top <
       parseFloat(getComputedStyle(document.documentElement).scrollPaddingTop)
@@ -2099,6 +3945,8 @@ async function act(action, el) {
   }
   if (a === "preview") return preview();
   if (a === "detail" || a === "gdetail") return detail(id, a === "gdetail");
+  if (["save", "want", "read", "dismiss", "restore", "rating"].includes(a) && isPaper(get(id)))
+    return markPaper(get(id), a, el, Number(extra));
   if (a === "save") {
     const unsave = get(id).activity.save;
     await api("item/" + id + "/" + (unsave ? "unsave" : "save"), {});
@@ -2256,16 +4104,38 @@ async function act(action, el) {
     toast(`精筛完成：入选 ${r.count} 篇` + (r.rejectedCount ? `，附 ${r.rejectedCount} 条取舍说明` : ""));
     return;
   }
+  if (personalMode && a === "preset") {
+    const paper = draft.topics.paper;
+    const seen = new Set(paper.any.map((t) => t.toLowerCase()));
+    const additions = researchPresets[id][1].filter((t) => !seen.has(t.toLowerCase()));
+    if (paper.any.length + additions.length > 80) return toast("每组最多 80 个关注词，请先精简现有词条");
+    paper.any.push(...additions);
+    $("#paperTerms").value = paper.any.join("，");
+    toast(additions.length ? `已添加 ${additions.length} 个关注词，请保存设置` : "这组关注词已在列表中");
+    return;
+  }
   if (a === "source") {
     const v = db.sources.find((x) => x.code === id),
       q = draft.topics[v.topic];
     q.sources = q.sources.includes(v.name)
       ? q.sources.filter((n) => n !== v.name)
       : [...q.sources, v.name];
-    page();
+    $(`[data-rule="${v.topic}.sources"]`).value = q.sources.join("，");
+    showSourcePicks(v.topic);
+    if (personalMode && v.topic === "paper") $("#paperFilters summary small").textContent = paperSummary(q);
     return;
   }
   if (a === "simulate" || a === "saveRules") {
+    if (personalMode) {
+      const invalid = $(".subscriptions [data-rule]:invalid");
+      if (invalid) {
+        const section = invalid.closest("details");
+        if (section) section.open = true;
+        if (invalid.closest("[hidden]")) return toast("请打开 AI 新闻并将每期上限设为 1 到 30。");
+        invalid.reportValidity();
+        return;
+      }
+    }
     const r = await api("rules?group=" + team + "&preview=" + (a === "simulate"), draft);
     if (a === "simulate") {
       show(
@@ -2289,16 +4159,21 @@ async function act(action, el) {
       );
       return;
     }
+    // Subscription saves must not clear unsaved drafts in the independent service forms.
+    const services = personalMode && $(".personal-services");
     draft = null;
     await reload();
+    if (services && view === "prefs") $(".personal-services")?.replaceWith(services);
     toast(team ? "群推荐规则已保存" : "个人订阅已保存");
     return;
   }
   if (a === "refresh") {
+    if (db.refreshing) return toast("来源同步中，请稍候");
     await api("admin/refresh" + (id ? "?code=" + id : ""), {});
     db.refreshing = true;
     page();
     toast("已开始同步公开来源");
+    if (personalMode) return followRefresh();
     const poll = async () => {
       try {
         if (view !== "admin") return;
@@ -2407,8 +4282,14 @@ async function act(action, el) {
   }
 }
 
+document.addEventListener("focusin", (e) => {
+  if (personalMode && !e.target.closest(".brief-tools")) closeBriefTools();
+});
+
 document.addEventListener("click", async (e) => {
   const b = e.target.closest("[data-act]");
+  if (personalMode && b?.closest(".brief-popup")) closeBriefTools(true);
+  else if (personalMode && !e.target.closest(".brief-tools")) closeBriefTools();
   if (dateMenuOpen && !e.target.closest(".date-control")) {
     dateMenuOpen = false;
     page();
@@ -2452,18 +4333,7 @@ document.addEventListener("input", (e) => {
     return;
   }
   if (q.id === "wxFeed") updateFeedHint();
-  if (q.id === "search") {
-    term = q.value.trim();
-    limit = 15;
-    topic = "all";
-    feedMode = "all";
-    if (!["home", "library", "saved", "group", "shared"].includes(view)) {
-      view = "library";
-      team = false;
-      draft = null;
-    }
-    page();
-  }
+  if (q.id === "search") searchLibrary(q.value);
   if (q.dataset.rule) {
     const [a, b] = q.dataset.rule.split(".");
     if (b)
@@ -2475,12 +4345,82 @@ document.addEventListener("input", (e) => {
               .map((t) => t.trim())
               .filter(Boolean);
     else draft[a] = a === "week_day" ? +q.value : q.value;
+    if (b === "sources") showSourcePicks(a);
+    if (personalMode && a === "paper") $("#paperFilters summary small").textContent = paperSummary(draft.topics.paper);
   }
 });
 
 document.addEventListener("change", async (e) => {
   const q = e.target,
     key = q.dataset.toggle;
+  if (personalMode && q.hasAttribute("data-recommendation")) {
+    if (busy) {
+      q.checked = !q.checked;
+      return;
+    }
+    busy = true;
+    try {
+      await saveProject("recommendations", { semantic: $("#semantic").checked, explore: $("#explore").checked }, q, "推荐方式已保存");
+    } catch (err) {
+      q.checked = !q.checked;
+      toast(err.message);
+    } finally {
+      busy = false;
+    }
+    return;
+  }
+  if (personalMode && q.id === "paperProject") {
+    const doc = +q.dataset.doc;
+    const before = get(doc);
+    const original = before.projectManual ? String(before.projectId) : "";
+    if (busy) {
+      q.value = original;
+      return;
+    }
+    busy = true;
+    q.disabled = true;
+    try {
+      await api("reading/project/" + doc, { project: q.value === "" ? null : +q.value });
+      try {
+        await reload();
+      } catch (err) {
+        modal.close();
+        throw Error("归属已保存，请刷新后查看新的分组。" + err.message);
+      }
+      // Refresh only the changed fields. Keep the current PDF picker and any OA results.
+      if (modal.open && q.isConnected) {
+        const o = get(doc);
+        const open = $(".recommendation-reasons")?.open;
+        $("#paperRecommendation").innerHTML = projectAssignment(o) + relevance(o);
+        if (open && $(".recommendation-reasons")) $(".recommendation-reasons").open = true;
+        $("#paperProject")?.focus({ preventScroll: true });
+        toast("已归入「" + projectName(o.projectId) + "」");
+      }
+    } catch (err) {
+      q.value = original;
+      toast(err.message);
+    } finally {
+      q.disabled = false;
+      busy = false;
+    }
+    return;
+  }
+  if (q.id === "projectFilter") {
+    projectFilter = q.value;
+    limit = 15;
+    topic = feedMode = "all";
+    insights.list = null;
+    invalidateInsights();
+    page();
+    $("#projectFilter").focus({ preventScroll: true });
+    return;
+  }
+  if (q.id === "insightMetric") {
+    insights.metric = q.value;
+    page();
+    $("#insightMetric").focus({ preventScroll: true });
+    return;
+  }
   if (q.id === "searchProvider" && db?.websearch?.providers) {
     const p = db.websearch.providers[q.value] || db.websearch.providers.tavily;
     if (!p) return;
@@ -2547,7 +4487,18 @@ document.addEventListener("change", async (e) => {
   const [a, b] = key.split(".");
   if (b) draft.topics[a][b] = q.checked;
   else draft[a] = q.checked;
-  if (b === "enabled") page();
+  if (b === "enabled") {
+    if (!personalMode) return page();
+    $("#" + a + "Fields").hidden = !q.checked;
+    if (a === "paper") {
+      $("#paperKeywords").hidden = !q.checked;
+      $("#paperFilters").hidden = !q.checked;
+    }
+  }
+  if (personalMode) {
+    $("#otherSubscriptions summary small").textContent = otherSummary(draft);
+    $("#paperFilters summary small").textContent = paperSummary(draft.topics.paper);
+  }
 });
 
 document.addEventListener("submit", async (e) => {
@@ -2557,6 +4508,13 @@ document.addEventListener("submit", async (e) => {
   if (busy) return;
   busy = true;
   try {
+    if (personalMode && form.id === "projectForm") {
+      const terms = data.terms.split(/[,，;；\n]/).map((t) => t.trim()).filter(Boolean);
+      if (!data.name.trim()) return toast("请填写项目名称");
+      if (terms.length > 24 || terms.some((t) => t.length > 60)) return toast("每个项目最多 24 个关键词，每个词不超过 60 字");
+      await saveProject("projects", { id: +form.dataset.id, name: data.name.trim(), terms }, form, "项目已保存");
+      return;
+    }
     if (form.id === "searchForm") {
       const b = form.querySelector("button[type=submit]");
       b.disabled = true;
@@ -2572,14 +4530,14 @@ document.addEventListener("submit", async (e) => {
           const checked = form.querySelector(`input[name="eng_${code}_on"]`)?.checked ?? false;
           engines[code] = {
             apiKey: keyVal,
-            enabled: keyVal ? true : checked,
+            enabled: personalMode ? checked : keyVal ? true : checked,
           };
         }
         await api("search/config", {
           engines,
           queries,
           days: +(data.days || 3),
-          enabled: form.querySelector('input[name="enabled"]')?.checked ?? true,
+          enabled: form.querySelector('input[name="enabled"]')?.checked ?? !personalMode,
         });
         await reload();
         toast("已保存个人联网搜索配置");
@@ -2600,7 +4558,7 @@ document.addEventListener("submit", async (e) => {
           model: data.model,
           protocol: data.protocol || "openai",
           apiKey: data.apiKey || "",
-          autoDaily: form.querySelector('input[name="autoDaily"]')?.checked ?? true,
+          autoDaily: form.querySelector('input[name="autoDaily"]')?.checked ?? !personalMode,
         });
         await reload();
         toast("已保存个人模型 API 配置");
@@ -2676,6 +4634,30 @@ document.addEventListener("submit", async (e) => {
 
 document.addEventListener("keydown", (e) => {
   if (e.isComposing || e.keyCode === 229) return;
+  if (personalMode && !modal.open) {
+    const panel = $(".brief-popup:not([hidden])");
+    if (e.key === "Escape" && (panel || dateMenuOpen)) {
+      e.preventDefault();
+      if (panel) closeBriefTools(true);
+      else {
+        dateMenuOpen = false;
+        page();
+        $(".date-trigger")?.focus({ preventScroll: true });
+      }
+      return;
+    }
+    if (e.target.closest(".brief-tools") && ["ArrowDown", "ArrowUp", "Home", "End"].includes(e.key)) {
+      e.preventDefault();
+      const reverse = e.key === "ArrowUp" || e.key === "End";
+      if (!panel) return toggleBriefTools(e.target.dataset.act.split(":")[1], reverse);
+      const items = Array.from(panel.querySelectorAll("button:enabled"));
+      const i = items.indexOf(e.target);
+      const next = e.key === "Home" ? 0 : e.key === "End" ? items.length - 1 :
+        (i + (reverse ? -1 : 1) + items.length) % items.length;
+      items[next]?.focus();
+      return;
+    }
+  }
   if ($(".drawer.open")) {
     if (e.key === "Escape") drawer(false);
     if (e.key === "Tab") {
@@ -2723,7 +4705,7 @@ document.addEventListener("keydown", (e) => {
     !e.altKey &&
     (e.key === "j" || e.key === "k")
   ) {
-    const items = $$(".lead-title-btn, .entry-title-btn");
+    const items = $$(".lead-title-btn, .entry-title-btn, .mag-title-btn");
     if (!items.length) return;
     e.preventDefault();
     const cur = items.indexOf(document.activeElement);

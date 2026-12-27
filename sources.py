@@ -3,11 +3,12 @@
 import datetime as dt
 import html
 import json
+import os
 import re
 import threading
 import time
 from email.utils import parsedate_to_datetime
-from urllib.parse import quote, urljoin, urlsplit
+from urllib.parse import quote, unquote, urljoin, urlsplit
 
 import requests
 from defusedxml import ElementTree as XML
@@ -55,6 +56,11 @@ JOURNALS = {
     "prb": ("Physical Review B", "2469-9950"),
     "jcp": ("The Journal of Chemical Physics", "0021-9606"),
 }
+if os.getenv("LAB_MODE") == "personal":
+    JOURNALS.update(
+        ted=("IEEE Transactions on Electron Devices", "0018-9383"),
+        apl=("Applied Physics Letters", "0003-6951"),
+    )
 for code, (journal, issn) in JOURNALS.items():
     SOURCES[code] = (
         "Crossref · " + journal,
@@ -230,10 +236,24 @@ def fetch(endpoint):
         return bytes(body)
 
 
+def is_pdf_link(link):
+    """Skip recognizable PDF resources when a page or cover is expected."""
+    return bool(re.search(
+        r"\.pdf(?:[/?#&;]|$)|/(?:e?pdf|pdfdirect)(?:[/?#]|$)|[?&]pdf(?:=|&|$)|[?&](?:format|type)=pdf(?:[&#]|$)",
+        unquote(link), re.I,
+    ))
+
+
+def _check_cover_redirect(response, **kwargs):
+    if response.is_redirect and is_pdf_link(response.headers["Location"]):
+        response.close()
+        raise requests.RequestException("Cover lookup redirected to a PDF")
+
+
 def fetch_article_image(article_url):
     """Best-effort extraction of og:image / twitter:image from a public article page."""
     link = url(article_url)
-    if not link:
+    if not link or is_pdf_link(link):
         return ""
     host = (urlsplit(link).hostname or "").lower()
     if not host or host in ("localhost", "127.0.0.1", "::1") or host.endswith(".local"):
@@ -244,9 +264,10 @@ def fetch_article_image(article_url):
             timeout=(5, 10),
             stream=True,
             allow_redirects=True,
+            hooks={"response": _check_cover_redirect},
             headers={
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/125.0 Safari/537.36",
-                "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
+                "Accept": "text/html,application/xhtml+xml;q=0.9",
             },
         ) as r:
             if not r.ok or "html" not in (r.headers.get("content-type") or "").lower():
@@ -272,7 +293,7 @@ def fetch_article_image(article_url):
             if cand.startswith("http://"):
                 cand = "https://" + cand[7:]
             cand = url(cand)[:1000]
-            if not cand.startswith("https://"):
+            if not cand.startswith("https://") or is_pdf_link(cand):
                 continue
             low = cand.lower()
             if any(

@@ -20,6 +20,7 @@ FIELDS = (
     "doi",
     "evidence",
     "reason",
+    "exploration",
     "actions",
     "summary",
     "private",

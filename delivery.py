@@ -8,6 +8,7 @@ import os
 
 import editions
 import editor
+import mobile_push
 import store as s
 
 log = logging.getLogger("uvicorn.error")
@@ -99,6 +100,8 @@ def due(pref, kind, at):
 
 
 def allowed(c, uid, kind, at):
+    if s.PERSONAL and uid != 1:
+        return False
     if uid and not c.execute("SELECT 1 FROM users WHERE active AND id=?", (uid,)).fetchone():
         return False
     return (kind != "weekly" or s.enabled(c, "weekly")) and due(s.rules(c, uid), kind, at)
@@ -155,6 +158,9 @@ def plan(c, uid, kind, at, *, catchup=False):
                 )
                 omit.update(covered)
         items = editor.selection(c, uid, pref, omit=omit)[0]
+        if s.PERSONAL and not items:
+            # Leave today open for a later successful sync on an empty or offline installation.
+            return []
     cur = editor.get_curation(c, uid, date) if (uid and kind == "daily") else None
     dedupe_note = cur["dedupe_note"] if cur else ""
     rejected_notes = cur["rejected_notes"] if cur else []
@@ -321,6 +327,8 @@ async def deliver(uid, kind, at, transport):
                 "UPDATE deliveries SET state=?,updated=? WHERE uid=? AND period=? AND kind=? AND part=?",
                 (state, s.stamp(), *key),
             )
+    if s.PERSONAL and uid == 1 and kind == "daily" and parts:
+        await asyncio.to_thread(mobile_push.auto_daily, at.date().isoformat())
 
 
 async def tick(at, transport=None):
@@ -330,10 +338,11 @@ async def tick(at, transport=None):
         ids = [
             u[0]
             for u in c.execute(
-                "SELECT id FROM users WHERE active AND (password IS NOT NULL OR ?)", (s.DEMO,)
+                "SELECT id FROM users WHERE active AND (password IS NOT NULL OR ?)",
+                (s.DEMO or s.PERSONAL,),
             )
         ]
-        schedule = {i: s.rules(c, i) for i in [0, *ids]}
+        schedule = {i: s.rules(c, i) for i in (ids if s.PERSONAL else [0, *ids])}
 
     async def dispatch(uid, kind):
         try:
@@ -356,24 +365,33 @@ async def refresh():
     try:
         await asyncio.to_thread(editor.refresh)
         await asyncio.to_thread(editor.enrich)
+        if s.PERSONAL:
+            await asyncio.to_thread(catch_up)
     except Exception as exc:
         log.warning("Collection incomplete (%s)", type(exc).__name__)
 
 
-def catch_up(at):
-    """A missed local edition is always web-only, even with sending enabled."""
+def catch_up(at=None):
+    """Never replay missed WeCom sends. Personal mobile delivery is a separate opt-in."""
     if not s.DEMO and os.getenv("LAB_WEB_CATCHUP") != "1":
         return
+    at = at or s.now()
+    new_daily = False
     with s.db() as c:
         c.execute("BEGIN IMMEDIATE")
-        for uid in [0] + [r[0] for r in c.execute("SELECT id FROM users WHERE active")]:
+        ids = [r[0] for r in c.execute("SELECT id FROM users WHERE active")]
+        for uid in (ids if s.PERSONAL else [0, *ids]):
             pref = s.rules(c, uid)
             for kind, field in (("daily", "time"), ("weekly", "week_time")):
                 scheduled = dt.datetime.combine(
                     at.date(), dt.time.fromisoformat(pref[field]), tzinfo=at.tzinfo
                 )
                 if scheduled < at:
-                    plan(c, uid, kind, scheduled, catchup=True)
+                    parts = plan(c, uid, kind, scheduled, catchup=True)
+                    if s.PERSONAL and uid == 1 and kind == "daily" and parts:
+                        new_daily = True
+    if new_daily:
+        mobile_push.auto_daily(at.date().isoformat())
 
 
 async def resume_demo(at):
@@ -390,7 +408,8 @@ async def resume_demo(at):
         active[code] and active[topic] and (stamps.get(code) or "") < cutoff
         for code, (_, topic, _, _) in s.SOURCES.items()
     )
-    if clock >= "07:30" and behind:
+    # A new personal installation starts offline until the user syncs or a scheduled slot arrives.
+    if clock >= "07:30" and behind and (not s.PERSONAL or stamps or clock in ("07:30", "09:00")):
         await refresh()
     await asyncio.to_thread(catch_up, at)
     await tick(at)

@@ -11,7 +11,6 @@ Credentials are stored per user in runtime/search/ outside team.sqlite3.
 from __future__ import annotations
 
 import datetime as dt
-import json
 import re
 import time
 from pathlib import Path
@@ -20,6 +19,7 @@ from urllib.parse import urlsplit
 
 import requests
 
+import config_storage
 import store as s
 from labris import dois, url
 from sources import CN, dateval, plain
@@ -52,12 +52,8 @@ _SEARCH_CACHE: dict[tuple[int, str], float] = {}
 _HAS_CJK = re.compile(r"[\u4e00-\u9fff]")
 
 
-def _dir() -> Path:
-    return s.DATA / "search"
-
-
 def _path(uid: int) -> Path:
-    return _dir() / f"user-{int(uid)}.json"
+    return config_storage.user_path("search", uid)
 
 
 def _mask_key(key: str) -> str:
@@ -104,11 +100,8 @@ def _normalize_config(raw: dict[str, Any] | None) -> dict[str, Any]:
 def load_config(uid: int) -> dict[str, Any] | None:
     if not uid:
         return None
-    p = _path(uid)
-    if not p.is_file():
-        return None
     try:
-        data = json.loads(p.read_text(encoding="utf-8"))
+        data = config_storage.read(_path(uid))
         if not isinstance(data, dict):
             return None
         return _normalize_config(data)
@@ -206,11 +199,7 @@ def save_config(
         "engines": merged_engines,
         "updatedAt": int(time.time()),
     }
-    p = _path(uid)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(".tmp")
-    tmp.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(p)
+    config_storage.write(_path(uid), record)
     _SEARCH_CACHE.pop((int(uid), s.now().date().isoformat()), None)
     return public_config(uid)
 
@@ -231,10 +220,7 @@ def clear_config(uid: int, provider: str = "") -> dict[str, Any]:
                 enabled=existing["enabled"],
             )
         return public_config(uid)
-    try:
-        _path(uid).unlink(missing_ok=True)
-    except OSError:
-        pass
+    config_storage.clear(_path(uid))
     _SEARCH_CACHE.pop((int(uid), s.now().date().isoformat()), None)
     return public_config(uid)
 
@@ -311,7 +297,7 @@ def _normalize_result(row: dict[str, Any], provider: str) -> dict[str, Any] | No
         "date": pub,
         "excerpt": snippet[:3000],
         "preprint": bool(arxiv_m),
-        "evidence": "科学漫游" if is_roaming else ("论文摘要" if (is_academic and len(snippet) >= 120) else "联网检索"),
+        "evidence": "科学漫游" if is_roaming else "联网检索",
     }
 
 

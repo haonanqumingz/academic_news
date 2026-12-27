@@ -63,7 +63,7 @@ def _user_lock(uid: int) -> threading.Lock:
 
 def enabled() -> bool:
     return (
-        not s.DEMO
+        s.mode() == "team"
         and os.getenv("LAB_TEAM_PREVIEW") != "1"
         and (SRC / "weread_auth.py").is_file()
     )

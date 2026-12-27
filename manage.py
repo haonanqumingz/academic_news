@@ -22,8 +22,8 @@ def copy_database(source, target):
         tables = {r[0] for r in src.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if not {"settings_lab", "users", "tokens", "evidence", "deliveries"} <= tables:
             raise ValueError("不是可恢复的研讯备份")
-        if src.execute("SELECT mode FROM settings_lab").fetchone()[0] != ("demo" if s.DEMO else "team"):
-            raise ValueError("不可跨演示库与正式库恢复")
+        if src.execute("SELECT mode FROM settings_lab").fetchone()[0] != s.mode():
+            raise ValueError("不可跨演示、个人或课题组模式恢复")
         target.parent.mkdir(parents=True, exist_ok=True)
         target.touch(exist_ok=False)
         dest = sqlite3.connect(target)
@@ -72,7 +72,7 @@ def main():
             "server:app", host="127.0.0.1", port=args.port, proxy_headers=False, access_log=False
         )
     elif args.op == "invite":
-        if s.DEMO:
+        if s.mode() != "team":
             raise ValueError("请先设置 LAB_MODE=team")
         import server
 

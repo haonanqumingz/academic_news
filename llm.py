@@ -8,7 +8,6 @@ team.sqlite3 so backups never export keys and members never share quotas.
 
 from __future__ import annotations
 
-import json
 import re
 import time
 from pathlib import Path
@@ -17,7 +16,7 @@ from urllib.parse import urlsplit
 
 import requests
 
-import store as s
+import config_storage
 
 PROVIDERS: dict[str, dict[str, Any]] = {
     "deepseek": {
@@ -148,7 +147,7 @@ PROTOCOLS = {"openai", "claude", "gemini", "mimo"}
 
 
 def _path(uid: int) -> Path:
-    return s.DATA / "llm" / f"user-{int(uid)}.json"
+    return config_storage.user_path("llm", uid)
 
 
 def _mask_key(key: str) -> str:
@@ -180,11 +179,8 @@ def _validate_url(url: str) -> str:
 def load_config(uid: int) -> dict[str, Any] | None:
     if not uid:
         return None
-    p = _path(uid)
-    if not p.is_file():
-        return None
     try:
-        data = json.loads(p.read_text(encoding="utf-8"))
+        data = config_storage.read(_path(uid))
         if not isinstance(data, dict) or not data.get("baseUrl") or not data.get("model"):
             return None
         return data
@@ -261,19 +257,12 @@ def save_config(
         "autoDaily": bool(auto_daily),
         "updatedAt": int(time.time()),
     }
-    p = _path(uid)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(".tmp")
-    tmp.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(p)
+    config_storage.write(_path(uid), record)
     return public_config(uid)
 
 
 def clear_config(uid: int) -> dict[str, Any]:
-    try:
-        _path(uid).unlink(missing_ok=True)
-    except OSError:
-        pass
+    config_storage.clear(_path(uid))
     return public_config(uid)
 
 

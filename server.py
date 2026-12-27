@@ -1,4 +1,4 @@
-"""Lab Brief web application. See README.md for demo and team startup."""
+"""Lab Brief web application for personal, demo and team use."""
 
 import asyncio
 import hashlib
@@ -10,37 +10,53 @@ import time
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 from threading import Lock
+from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
-from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Request, Response
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, HTTPException, Request, Response
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator
 
+import adaptive_weights
 import editions
 import editor
 import interaction
 import labris
 import llm
+import mobile_push
+import paper_actions
+import reading_feedback
+import reading_insights
+import reading_notes
+import research_projects
 import store as s
 import websearch
 import wechrss
 import wecom
 import wxfeeds
+import zotero_learning
+import zotero_local
 from sources import SOURCES, resolve
 
-COOKIE = "lab_demo" if s.DEMO else "lab_team"
+COOKIE = "lab_" + s.mode()
 
 
 @asynccontextmanager
 async def lifespan(app):
     s.init()
+    if s.PERSONAL:
+        # Reopening the desktop app requires the new launcher's link.
+        with s.db() as c:
+            c.execute("DELETE FROM tokens WHERE purpose='session'")
     tasks = []
     if os.getenv("LAB_JOBS") == "1":
         from delivery import worker
 
         tasks.append(asyncio.create_task(worker()))
-    if not s.DEMO and os.getenv("LAB_BOT") == "1":
+    if s.mode() == "team" and os.getenv("LAB_BOT") == "1":
         from wecom import listen
 
         tasks.append(asyncio.create_task(listen()))
@@ -51,12 +67,23 @@ async def lifespan(app):
 
 
 app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+app.state.papers = paper_actions.PaperChoices()
 app.mount("/assets", StaticFiles(directory=s.ROOT / "static"), name="assets")
+
+
+def require_collaboration():
+    if s.PERSONAL:
+        raise HTTPException(403, "个人版不提供课题组协作或企业微信投递")
+
+
+collaboration = APIRouter(dependencies=[Depends(require_collaboration)])
 
 
 @app.middleware("http")
 async def access(req: Request, call_next):
     host = req.headers.get("host", "").lower().split(":")[0]
+    if s.PERSONAL and (host != "127.0.0.1" or not req.client or req.client.host != "127.0.0.1"):
+        return Response(status_code=403)
     if host not in ("127.0.0.1", "localhost", os.getenv("LAB_HOSTNAME", "localhost").lower()) or (
         s.DEMO
         and (host not in ("127.0.0.1", "localhost") or req.client.host not in ("127.0.0.1", "::1"))
@@ -86,12 +113,39 @@ async def access(req: Request, call_next):
 
 @app.exception_handler(ValueError)
 async def invalid(req, err):
-    return JSONResponse({"detail": str(err)[:200]}, 400)
+    return JSONResponse({"detail": str(err)[:200]}, 403 if isinstance(err, paper_actions.WantRequired) else 400)
+
+
+@app.exception_handler(RequestValidationError)
+async def invalid_input(req, err):
+    # The default 422 response includes raw invalid fields, potentially the SendKey.
+    if req.url.path == "/api/mobile/config":
+        return JSONResponse({"detail": "请检查微信推送设置和 SendKey 格式。"}, 422)
+    return await request_validation_exception_handler(req, err)
 
 
 @app.get("/")
 def home():
     return FileResponse(s.ROOT / "static" / "index.html")
+
+
+@app.get("/desktop/start")
+def desktop_start(request: Request):
+    if not s.PERSONAL:
+        raise HTTPException(404)
+    expected = os.getenv("LAB_DESKTOP_TOKEN")
+    supplied = request.query_params.get("token", "")
+    if not expected or not hmac.compare_digest(supplied.encode(), expected.encode()):
+        raise HTTPException(403, "启动链接已失效，请重新打开研讯")
+    with s.db() as c:
+        c.execute(
+            "DELETE FROM tokens WHERE digest=? AND purpose='session'",
+            (s.sha(request.cookies.get(COOKIE, "")),),
+        )
+        session = s.temp_token(c, 1, "session", 365 * 86400)
+    response = RedirectResponse("/", status_code=303)
+    response.set_cookie(COOKIE, session, httponly=True, samesite="strict")
+    return response
 
 
 def user(request: Request):
@@ -113,8 +167,8 @@ def admin(u=Depends(user)):
 
 
 def audience(u, group):
-    if group and not u["admin"]:
-        raise HTTPException(403, "群规则仅管理员可修改")
+    if group:
+        require_collaboration()
     return 0 if group else u["id"]
 
 
@@ -153,12 +207,13 @@ gate = Lock()
 def mode():
     return {
         "demo": s.DEMO,
+        "personal": s.PERSONAL,
         "preview": os.getenv("LAB_TEAM_PREVIEW") == "1",
         "jobs": os.getenv("LAB_JOBS") == "1",
     }
 
 
-@app.post("/api/login")
+@collaboration.post("/api/login")
 def login(form: Login, request: Request, response: Response):
     with s.db() as c:
         if s.DEMO:
@@ -245,7 +300,7 @@ class Rules(Form):
     week_time: str = Field(pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
     skip_group: bool = False
     cards: bool = False
-    smart_curate: bool = True
+    smart_curate: bool = Field(default_factory=lambda: not s.PERSONAL)
     profile: str = Field(default="", max_length=1200)
 
     def checked(self):
@@ -257,15 +312,27 @@ class Rules(Form):
         return self.model_dump()
 
 
+def recommendation_reason(item, ranking):
+    reason = item["reason"]
+    for label, scores in ranking.components():
+        if item["id"] in scores:
+            delta = scores[item["id"]][0]
+            reason += f" · {label} {delta:+g}" if delta else f" · {label}持平"
+    if item.get("exploration"):
+        reason += " · 探索推荐"
+    return reason
+
+
 @app.get("/api/dashboard")
 def dashboard(u=Depends(user)):
     uid = u["id"]
     with s.db() as c:
         docs = s.visible(c, uid)
         active = s.modules(c)
-        mine, reasons = editor.selection(c, uid, items=docs)
-        shared_docs = s.visible(c, 0)
-        group = editor.selection(c, 0, items=shared_docs)[0]
+        ranking = editor.Ranking(c, uid, docs)
+        mine, reasons = editor.selection(c, uid, items=docs, ranking=ranking)
+        shared_docs = {} if s.PERSONAL else s.visible(c, 0)
+        group = [] if s.PERSONAL else editor.selection(c, 0, items=shared_docs)[0]
         board = [
             dict(shared_docs[r["doc"]], actions=[r["name"] + " 分享"], occurred=r["occurred"])
             for r in c.execute(
@@ -287,7 +354,10 @@ def dashboard(u=Depends(user)):
                 (uid,),
             )
         ]
-        today_docs = [docs[e["id"]] for e in (current or {}).get("entries", []) if e.get("id") in docs]
+        today_docs = [
+            docs[e["id"]] for e in (current or {}).get("entries", [])
+            if e.get("id") in docs and not docs[e["id"]]["activity"].get("dismiss")
+        ]
         checked_imgs = {r[0] for r in c.execute("SELECT doc FROM doc_images")}
         cur = editor.get_curation(c, uid, today)
         user_rules = s.rules(c, uid)
@@ -297,9 +367,14 @@ def dashboard(u=Depends(user)):
         needs_enrich = needs_curate or any(
             (
                 not (i.get("summary") and i.get("headline"))
-                and (i.get("excerpt") or i.get("doi") or i.get("wx"))
+                and (editor._can_summarize(i) or i.get("doi") or i.get("wx"))
             )
-            or (not i.get("image") and i.get("url") and i["id"] not in checked_imgs)
+            or (
+                not i.get("private")
+                and not i.get("image")
+                and i.get("url")
+                and i["id"] not in checked_imgs
+            )
             for i in [*mine, *today_docs]
         )
         if needs_enrich:
@@ -307,6 +382,8 @@ def dashboard(u=Depends(user)):
         view = {
             "user": u,
             "demo": s.DEMO,
+            "personalMode": s.PERSONAL,
+            "ablesci": ablesci_status(c) if s.PERSONAL else None,
             "time": s.stamp(),
             "items": list(docs.values()),
             "wechat": {
@@ -327,7 +404,9 @@ def dashboard(u=Depends(user)):
                 if cur
                 else None
             ),
-            "personal": [{"id": i["id"], "reason": i["reason"]} for i in mine],
+            "personal": [dict(id=i["id"], reason=recommendation_reason(i, ranking),
+                              **({"basis": i["reason"], "exploration": i.get("exploration")} if s.PERSONAL else {}))
+                         for i in mine],
             "today": current,
             "rejected": reasons,
             "group": public,
@@ -339,20 +418,41 @@ def dashboard(u=Depends(user)):
             "health": [dict(r) for r in c.execute("SELECT * FROM health")],
             "logs": logs,
             "editions": editions.index(c, uid),
-            "groupEditions": editions.index(c, 0),
+            "groupEditions": [] if s.PERSONAL else editions.index(c, 0),
             "refreshing": editor.lock.locked(),
             "enriching": editor.is_enriching(uid),
             "model": editor.model_ready(uid),
-            "llm": llm.public_config(uid),
+            "llm": model_settings(uid),
             "websearch": websearch.public_config(uid),
             "jobs": os.getenv("LAB_JOBS") == "1",
-            "wecom": wecom.status(c),
+            "wecom": (
+                {"state": "disabled", "paired": False, "setup": False}
+                if s.PERSONAL else wecom.status(c)
+            ),
             "outbound": s.can_deliver(c, uid),
             "groupOutbound": s.can_deliver(c, 0),
-            "pairedDelivery": os.getenv("LAB_SEND_GROUP") == "1",
+            "pairedDelivery": not s.PERSONAL and os.getenv("LAB_SEND_GROUP") == "1",
             "previewMode": os.getenv("LAB_TEAM_PREVIEW") == "1",
         }
-        if u["admin"]:
+        if s.PERSONAL:
+            if ranking.groups is not None:
+                groups = ranking.groups
+                view["projects"] = groups.projects
+                view["recommendations"] = dict(semantic=ranking.use_semantic, explore=ranking.explore)
+                for doc, project in groups.by_doc.items():
+                    docs[doc].update(projectId=project, projectManual=doc in groups.manual)
+            for doc, (_, labels) in ranking.zotero.items():
+                docs[doc]["learning"] = labels
+            for doc, (bonus, labels) in ranking.feedback.items():
+                if not editor.reading_exclusion(docs[doc]):
+                    docs[doc]["feedback"] = {"bonus": bonus, "reasons": labels}
+            for key, scores in (("adaptive", ranking.adaptive), ("semantic", ranking.semantic)):
+                for doc, (bonus, labels) in scores.items():
+                    if doc not in reasons or reasons[doc] in ("超出条数", "未入选本期精筛"):
+                        docs[doc][key] = {"bonus": bonus, "reasons": labels}
+            view["feedbackCounts"] = reading_feedback.counts(docs)
+            view.update(groupLogs=[], members=[])
+        elif u["admin"]:
             view["wecom"]["setup"] = local_setup()
             view["groupLogs"] = [
                 dict(r)
@@ -381,27 +481,27 @@ def wechrss_state(u=Depends(user)):
     return wechrss.status(u["id"])
 
 
-@app.post("/api/wechrss/login/start")
+@collaboration.post("/api/wechrss/login/start")
 def wechrss_login_start(u=Depends(user)):
     return wechrss.start_login(u["id"])
 
 
-@app.post("/api/wechrss/login/cancel")
+@collaboration.post("/api/wechrss/login/cancel")
 def wechrss_login_cancel(u=Depends(user)):
     return wechrss.cancel_login(u["id"])
 
 
-@app.post("/api/wechrss/logout")
+@collaboration.post("/api/wechrss/logout")
 def wechrss_logout(u=Depends(user)):
     return wechrss.logout(u["id"])
 
 
-@app.post("/api/wechrss/follow")
+@collaboration.post("/api/wechrss/follow")
 def wechrss_follow(form: WechRssLink, u=Depends(user)):
     return wechrss.subscribe(u["id"], form.link, form.topic)
 
 
-@app.post("/api/wechrss/forget")
+@collaboration.post("/api/wechrss/forget")
 def wechrss_forget(form: WechRssLink, u=Depends(user)):
     if not wechrss.enabled():
         raise ValueError("请在课题组正式版管理 WechRss 订阅")
@@ -439,21 +539,26 @@ def manage_feed(action: str, form: FeedAction, u=Depends(user)):
 @app.get("/api/edition/{kind}/{period}")
 def edition(kind: str, period: str, group: bool = False, u=Depends(user)):
     with s.db() as c:
-        return editions.read(c, 0 if group else u["id"], period, kind)
+        return editions.read(c, audience(u, group), period, kind)
 
 
 @app.post("/api/rules")
 def update_rules(form: Rules, group: bool = False, preview: bool = False, u=Depends(user)):
     uid = audience(u, group)
+    if group and not u["admin"]:
+        raise HTTPException(403, "群规则仅管理员可修改")
     prefs = form.checked()
     with s.db() as c:
         if not preview:
             s.save_rules(c, uid, prefs)
             if uid:
                 c.execute("DELETE FROM curations WHERE uid=? AND period=?", (uid, s.now().date().isoformat()))
-        items, reject = editor.selection(c, uid, prefs)
+        docs = s.visible(c, uid)
+        ranking = editor.Ranking(c, uid, docs)
+        items, reject = editor.selection(c, uid, prefs, items=docs, ranking=ranking)
         return {
-            "items": [dict(id=i["id"], title=i["title"], reason=i["reason"]) for i in items],
+            "items": [dict(id=i["id"], title=i["title"],
+                           reason=recommendation_reason(i, ranking)) for i in items],
             "reject": reject,
         }
 
@@ -508,7 +613,7 @@ def weekly(group: bool = False, u=Depends(user)):
     with s.db() as c:
         if not s.enabled(c, "weekly"):
             raise ValueError("周报已停用")
-        return editor.week(c, 0 if group else u["id"])
+        return editor.week(c, audience(u, group))
 
 
 class LlmConfigForm(Form):
@@ -517,12 +622,19 @@ class LlmConfigForm(Form):
     model: str = Field(default="", max_length=160)
     protocol: str = Field(default="openai", max_length=24)
     apiKey: str = Field(default="", max_length=512)
-    autoDaily: bool = True
+    autoDaily: bool = Field(default_factory=lambda: not s.PERSONAL)
+
+
+def model_settings(uid):
+    config = llm.public_config(uid)
+    if s.PERSONAL and not config["configured"]:
+        config["autoDaily"] = False
+    return config
 
 
 @app.get("/api/llm/config")
 def llm_get(u=Depends(user)):
-    return llm.public_config(u["id"])
+    return model_settings(u["id"])
 
 
 @app.post("/api/llm/config")
@@ -548,7 +660,8 @@ def llm_test(u=Depends(user)):
 
 @app.post("/api/llm/clear")
 def llm_clear(u=Depends(user)):
-    return llm.clear_config(u["id"])
+    llm.clear_config(u["id"])
+    return model_settings(u["id"])
 
 
 class SearchEngineForm(Form):
@@ -603,10 +716,10 @@ def summarize_doc(doc: int, u=Depends(user)):
 def daily_poster(scope: str = "mine", u=Depends(user)):
     import poster
 
-    uid = 0 if scope == "group" else u["id"]
+    uid = audience(u, scope == "group")
     today = s.now().date().isoformat()
     with s.db() as c:
-        docs = s.visible(c, u["id"] if scope != "group" else 0)
+        docs = s.visible(c, uid)
         cur = editions.latest_daily(c, uid, docs=docs)
         if cur and cur.get("entries"):
             items = []
@@ -637,13 +750,14 @@ def daily_poster(scope: str = "mine", u=Depends(user)):
 
 @app.post("/api/analysis")
 def analyze(group: bool = False, u=Depends(user)):
+    uid = audience(u, group)
     use_personal = (not group) and llm.configured(u["id"])
     with s.db() as c:
         if not s.enabled(c, "weekly"):
             raise ValueError("周报已停用")
         if not use_personal and not s.enabled(c, "summary"):
             raise ValueError("AI 周报未启用，请在「订阅设置」配置个人模型 API")
-        report = editor.week(c, 0 if group else u["id"])
+        report = editor.week(c, uid)
     if not report["entries"]:
         raise ValueError("本周暂无活动")
     try:
@@ -686,13 +800,15 @@ class Submit(Form):
             doi=doi,
             excerpt=self.excerpt,
             preprint=self.preprint,
-            evidence="成员摘录" if self.excerpt else "仅题录",
+            evidence=("个人摘录" if s.PERSONAL else "成员摘录") if self.excerpt else "仅题录",
             candidates=labris.dois(self.title + " " + self.excerpt) if self.clue else [],
         )
 
 
 @app.post("/api/submit")
 def submit(form: Submit, u=Depends(user)):
+    if form.public:
+        require_collaboration()
     with s.db() as c:
         if not s.enabled(c, "manual") or not s.enabled(c, form.topic):
             raise ValueError("收录或板块已关闭")
@@ -734,15 +850,416 @@ def ris(form: Import, confirm: bool = False, u=Depends(user)):
 
 
 @app.post("/api/item/{doc}/{action}")
-def interact(doc: int, action: str, u=Depends(user)):
+def interact(doc: int, action: str, u=Depends(user), clear_rating: int | None = None):
     with s.db() as c:
         if action == "share":
+            require_collaboration()
             s.share(c, u["id"], doc)
         elif action in ("save", "unsave"):
             s.activity(c, u["id"], doc, action)
+        elif action in ("want", "read", "unmark", "dismiss", "restore"):
+            personal_user(u)
+            s.mark_reading(c, u["id"], doc, action, clear_rating=clear_rating)
         else:
             raise ValueError("操作无效")
     return {"ok": True}
+
+
+def personal_user(u=Depends(user)):
+    if not s.PERSONAL:
+        raise HTTPException(403, "此功能仅在个人版提供")
+    return u
+
+
+class PaperRating(Form):
+    rating: int = Field(strict=True, ge=0, le=5)
+
+
+@app.post("/api/reading/rating/{doc}")
+def paper_rating(doc: int, form: PaperRating, u=Depends(personal_user)):
+    with s.db() as c:
+        s.rate_paper(c, u["id"], doc, form.rating)
+    return {"ok": True}
+
+
+def ablesci_status(c):
+    """Local reminders only. Opening AbleSci does not confirm a check-in or request."""
+    today = s.now().date().isoformat()
+    checked = c.execute("SELECT 1 FROM ablesci_checkins WHERE day=?", (today,)).fetchone()
+    rows = c.execute("SELECT doc,state,updated FROM ablesci_requests ORDER BY updated DESC, doc DESC")
+    return {"today": today, "checked": bool(checked), "items": [dict(row) for row in rows]}
+
+
+@app.get("/api/ablesci")
+def ablesci_list(u=Depends(personal_user)):
+    with s.db() as c:
+        return ablesci_status(c)
+
+
+class CheckIn(Form):
+    date: str = Field(max_length=10)
+    checked: StrictBool
+
+
+@app.post("/api/ablesci/checkin")
+def ablesci_checkin(form: CheckIn, u=Depends(personal_user)):
+    if form.date != s.now().date().isoformat():
+        raise ValueError("日期已切换，请刷新科研通页面后再标记。")
+    with s.db() as c:
+        if form.checked:
+            c.execute("INSERT OR IGNORE INTO ablesci_checkins VALUES(?)", (form.date,))
+        else:
+            c.execute("DELETE FROM ablesci_checkins WHERE day=?", (form.date,))
+        return ablesci_status(c)
+
+
+class HelpState(Form):
+    state: Literal["pending", "posted", "received", "remove"]
+
+
+@app.post("/api/ablesci/request/{doc}")
+def ablesci_request(doc: int, form: HelpState, u=Depends(personal_user)):
+    with s.db() as c:
+        if form.state == "remove":
+            c.execute("DELETE FROM ablesci_requests WHERE doc=?", (doc,))
+        else:
+            item = s.require_doc(c, u["id"], doc)
+            if item["type"] != "paper":
+                raise ValueError("请先关联原始论文，再从论文详情发起求助。")
+            c.execute("INSERT OR REPLACE INTO ablesci_requests VALUES(?,?,?)", (doc, form.state, s.stamp()))
+        return ablesci_status(c)
+
+
+def reading_source(doc: int, u=Depends(personal_user)):
+    with s.db() as c:
+        return s.require_doc(c, u["id"], doc)
+
+
+def wanted_source(obj=Depends(reading_source)):
+    paper_actions.require_wanted(obj)
+    return obj
+
+
+class ZoteroSelection(Form):
+    collection: str = Field(pattern=r"^([A-Z0-9]{8})?$")
+    preview: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
+@app.post("/api/zotero/{doc}/prepare")
+def zotero_prepare(obj=Depends(reading_source)):
+    return zotero_local.transfer(obj)
+
+
+@app.post("/api/zotero/{doc}/save")
+def zotero_save(form: ZoteroSelection, obj=Depends(reading_source)):
+    return zotero_local.transfer(obj, form)
+
+
+@app.get("/api/zotero/{doc}/ris")
+def zotero_ris(obj=Depends(reading_source)):
+    return zotero_local.ris(obj)
+
+
+@app.post("/api/zotero/open/{key}")
+def zotero_open(key: str, u=Depends(personal_user)):
+    zotero_local.open_item(key)
+    return {"ok": True}
+
+
+class ReadingBatch(Form):
+    ids: list[Annotated[int, Field(strict=True, gt=0, lt=2**63)]] = Field(min_length=1, max_length=10)
+
+
+class NoteDirectory(Form):
+    folder: str = Field(max_length=4096)
+
+
+class MobileConfig(Form):
+    sendkey: str = Field(default="", max_length=256)
+    enabled: StrictBool
+    format: Literal["links", "digest", "review"] = "links"
+
+
+def reading_owner(u=Depends(personal_user)):
+    if u["id"] != 1:
+        raise HTTPException(403, "仅限本机个人账户使用科研洞察。")
+    return u
+
+
+@app.get("/api/reading/insights")
+def insights(days: int = 28, project: int | None = None, u=Depends(reading_owner)):
+    with s.db() as c:
+        # Read marks and issues from the same snapshot, even during a sync.
+        c.execute("BEGIN")
+        return reading_insights.report(c, days, project)
+
+
+ProjectId = Annotated[int, Field(ge=0, le=2**63 - 1, strict=True)]
+
+
+class ProjectForm(Form):
+    id: ProjectId = 0
+    name: str = Field(min_length=1, max_length=40)
+    terms: list[Annotated[str, Field(max_length=60)]] = Field(default_factory=list, max_length=24)
+
+
+class PaperProject(Form):
+    project: ProjectId | None
+
+
+class RecommendationOptions(Form):
+    semantic: StrictBool
+    explore: StrictBool
+
+
+@app.post("/api/reading/projects")
+def save_project(form: ProjectForm, u=Depends(reading_owner)):
+    with s.db() as c:
+        return dict(ok=True, id=research_projects.save(c, form.id, form.name, form.terms))
+
+
+@app.post("/api/reading/projects/{project}/remove")
+def remove_project(project: int, u=Depends(reading_owner)):
+    with s.db() as c:
+        if not 0 < project < 2**63 or not c.execute("DELETE FROM research_projects WHERE id=?", (project,)).rowcount:
+            raise ValueError("项目已不存在，请刷新。")
+    return {"ok": True}
+
+
+@app.post("/api/reading/project/{doc}")
+def assign_project(doc: int, form: PaperProject, u=Depends(reading_owner)):
+    if not 0 < doc < 2**63:
+        raise ValueError("无效的论文编号。")
+    with s.db() as c:
+        research_projects.assign(c, doc, form.project)
+    return {"ok": True}
+
+
+@app.post("/api/reading/recommendations")
+def set_recommendations(form: RecommendationOptions, u=Depends(reading_owner)):
+    with s.db() as c:
+        c.executemany("UPDATE switches SET enabled=? WHERE code=?",
+                      [(form.semantic, "semantic"), (form.explore, "explore")])
+    return {"ok": True}
+
+
+@app.get("/api/reading/settings")
+def reading_settings(u=Depends(personal_user)):
+    return {"notes": reading_notes.settings(), "mobile": mobile_push.public_config()}
+
+
+@app.post("/api/reading/pick")
+def reading_pick(u=Depends(personal_user)):
+    pick = getattr(app.state, "pick_folder", None)
+    if not pick:
+        raise ValueError("当前窗口不能选择目录，请粘贴本机绝对路径。")
+    return {"folder": pick()}
+
+
+@app.post("/api/reading/notes")
+def reading_config(form: NoteDirectory, u=Depends(personal_user)):
+    return reading_notes.configure(form.folder)
+
+
+@app.post("/api/reading/check")
+def reading_check(form: ReadingBatch, u=Depends(personal_user)):
+    with s.db() as c:
+        objects = [s.require_doc(c, u["id"], doc) for doc in dict.fromkeys(form.ids)]
+    zotero = zotero_local.status_many(objects)
+    notes = reading_notes.status_many(objects)
+    return {"items": {doc: {"zotero": item, "note": notes[doc]} for doc, item in zotero.items()}}
+
+
+def verified_zotero_key(obj):
+    match = zotero_local.status_many([obj])[str(obj["id"])]
+    return match["key"] if match["state"] == "existing" else ""
+
+
+@app.post("/api/reading/note/{doc}")
+def reading_note(obj=Depends(reading_source)):
+    return reading_notes.save_or_open(obj, verified_zotero_key(obj))
+
+
+@app.get("/api/reading/export/{doc}")
+def reading_export(obj=Depends(reading_source)):
+    return reading_notes.render(obj, verified_zotero_key(obj))
+
+
+@app.post("/api/reading/oa/{doc}")
+def reading_oa(obj=Depends(wanted_source)):
+    return app.state.papers.lookup(obj)
+
+
+class PaperBrowser(Form):
+    browser: Literal["default", "edge"]
+
+
+class PaperChoice(Form):
+    ticket: str = Field(pattern=r"^[0-9a-f]{48}$")
+
+
+def desktop_dialog(name):
+    pick = getattr(app.state, name, None)
+    if not pick:
+        raise ValueError("请在 Windows 桌面版中选择文件或目录。")
+    return pick
+
+
+@app.post("/api/reading/institution/{doc}")
+def paper_institution(form: PaperBrowser, obj=Depends(wanted_source)):
+    return paper_actions.institution(obj, form.browser)
+
+
+@app.post("/api/reading/download/{doc}")
+def paper_download(form: PaperChoice, obj=Depends(wanted_source)):
+    return app.state.papers.download(obj, form.ticket, desktop_dialog("pick_folder"))
+
+
+@app.post("/api/reading/pdf/{doc}/pick")
+def paper_pick(obj=Depends(reading_source)):
+    return app.state.papers.preview(obj, desktop_dialog("pick_pdf"))
+
+
+@app.post("/api/reading/pdf/{doc}/attach")
+def paper_attach(form: PaperChoice, obj=Depends(reading_source)):
+    return app.state.papers.attach(obj, form.ticket)
+
+
+class LearningScope(Form):
+    collection: str = Field(default="", pattern=r"^([A-Z0-9]{8})?$")
+
+
+class LearningApproval(Form):
+    token: str = Field(pattern=r"^[a-f0-9]{48}$")
+
+
+class LearningToggle(Form):
+    enabled: StrictBool
+
+
+@app.get("/api/reading/weights")
+def reading_weights(project: int | None = None, u=Depends(reading_owner)):
+    with s.db() as c:
+        c.execute("BEGIN")
+        docs = s.visible(c, u["id"])
+        groups = research_projects.Groups(c, docs)
+        if project is None:
+            report = adaptive_weights.report(c, docs, groups)
+        else:
+            report = adaptive_weights.report(c, groups.subset(project))
+            for row in report["topics"] + report["sources"]:
+                row["projectId"] = project
+        return dict(enabled=s.enabled(c, "adaptive"), **report)
+
+
+@app.post("/api/reading/weights")
+def set_reading_weights(form: LearningToggle, u=Depends(reading_owner)):
+    with s.db() as c:
+        c.execute("UPDATE switches SET enabled=? WHERE code='adaptive'", (form.enabled,))
+    return {"ok": True, "enabled": form.enabled}
+
+
+# One local user and one window. Only the latest preview can be applied.
+learning_lock = Lock()
+app.state.learning_preview = None
+
+
+@app.get("/api/learning")
+def learning_current(u=Depends(personal_user)):
+    with s.db() as c:
+        return s.learning_state(c)
+
+
+@app.get("/api/learning/collections")
+def learning_collections(u=Depends(personal_user)):
+    return {"collections": zotero_learning.collections()}
+
+
+def learning_changes(c, uid, profile):
+    docs = s.visible(c, uid)
+    prefs = s.rules(c, uid)
+    prefs["smart_curate"] = False
+    ranking = editor.Ranking(c, uid, docs)
+
+    def positions(signals):
+        ranking.zotero = signals
+        rows, _ = editor.selection(c, uid, prefs, items=docs, ranking=ranking)
+        papers = (x["id"] for x in rows if x["type"] == "paper")
+        return {doc: rank for rank, doc in enumerate(papers, 1)}
+
+    before = positions(ranking.zotero)
+    signals = editor.learning_signals(c, uid, docs, profile)
+    after = positions(signals)
+    changes = []
+    for doc in after | before:
+        if before.get(doc) != after.get(doc) or doc in signals:
+            bonus, reasons = signals.get(doc, (0, []))
+            changes.append(dict(id=doc, title=docs[doc]["title"], before=before.get(doc),
+                                after=after.get(doc), reasons=reasons, bonus=bonus))
+    return changes
+
+
+@app.post("/api/learning/preview")
+def learning_preview(form: LearningScope, u=Depends(personal_user)):
+    with learning_lock:
+        app.state.learning_preview = None
+        profile = zotero_learning.learn(form.collection)
+        profile["learnedAt"] = s.stamp()
+        with s.db() as c:
+            changes = learning_changes(c, u["id"], profile)
+        token = secrets.token_hex(24)
+        app.state.learning_preview = (s.DB, token, profile)
+        return {"preview": profile, "token": token, "changes": changes}
+
+
+@app.post("/api/learning/apply")
+def learning_apply(form: LearningApproval, u=Depends(personal_user)):
+    with learning_lock:
+        pending = app.state.learning_preview
+        if not pending or pending[0] != s.DB or not hmac.compare_digest(pending[1], form.token):
+            raise ValueError("预览已失效，请重新学习并核对结果。")
+        with s.db() as c:
+            c.execute("INSERT OR REPLACE INTO zotero_profile VALUES(1,1,?)", (s.pack(pending[2]),))
+            result = s.learning_state(c)
+        app.state.learning_preview = None
+        return result
+
+
+@app.post("/api/learning/enabled")
+def learning_enabled(form: LearningToggle, u=Depends(personal_user)):
+    with learning_lock, s.db() as c:
+        if not c.execute("UPDATE zotero_profile SET enabled=? WHERE uid=1", (form.enabled,)).rowcount:
+            raise ValueError("请先从 Zotero 学习并确认应用。")
+        app.state.learning_preview = None
+        return s.learning_state(c)
+
+
+@app.post("/api/learning/clear")
+def learning_clear(u=Depends(personal_user)):
+    with learning_lock, s.db() as c:
+        c.execute("DELETE FROM zotero_profile")
+        app.state.learning_preview = None
+        return s.learning_state(c)
+
+
+@app.post("/api/mobile/config")
+def mobile_config(form: MobileConfig, u=Depends(personal_user)):
+    return mobile_push.configure(form.sendkey, form.enabled, form.format)
+
+
+@app.post("/api/mobile/clear")
+def mobile_clear(u=Depends(personal_user)):
+    return mobile_push.clear()
+
+
+@app.post("/api/mobile/test")
+def mobile_test(u=Depends(personal_user)):
+    return mobile_push.test()
+
+
+@app.post("/api/mobile/today")
+def mobile_today(u=Depends(personal_user)):
+    return mobile_push.push_today()
 
 
 class DOI(Form):
@@ -778,7 +1295,7 @@ def link(form: DOI, u=Depends(user)):
 
 def local_setup():
     return (
-        not s.DEMO
+        s.mode() == "team"
         and os.getenv("LAB_LOCAL_SETUP") == "1"
         and os.getenv("LAB_BOT") == "1"
         and not os.getenv("WECOM_BOT_ID")
@@ -786,7 +1303,7 @@ def local_setup():
     )
 
 
-@app.post("/api/admin/connect")
+@collaboration.post("/api/admin/connect")
 async def connect_bot(request: Request, u=Depends(admin)):
     # Only the loopback launcher permits interactive configuration. Avoid reflecting
     # credentials in framework validation errors, URLs, or persisted settings.
@@ -809,7 +1326,7 @@ async def connect_bot(request: Request, u=Depends(admin)):
     return {"ok": True}
 
 
-@app.post("/api/admin/pair-group")
+@collaboration.post("/api/admin/pair-group")
 def pair_group(u=Depends(admin)):
     with s.db() as c:
         c.execute("BEGIN IMMEDIATE")
@@ -820,7 +1337,7 @@ def pair_group(u=Depends(admin)):
         return {"token": s.temp_token(c, u["id"], "pair", 600)}
 
 
-@app.post("/api/admin/detach-group")
+@collaboration.post("/api/admin/detach-group")
 def detach_group(u=Depends(admin)):
     if s.DEMO:
         raise ValueError("演示版不能关联群聊")
@@ -830,7 +1347,7 @@ def detach_group(u=Depends(admin)):
     return {"ok": True}
 
 
-@app.post("/api/admin/wecom/test-group-brief")
+@collaboration.post("/api/admin/wecom/test-group-brief")
 async def test_group_brief(u=Depends(admin)):
     import delivery
 
@@ -873,7 +1390,7 @@ async def test_group_brief(u=Depends(admin)):
     return {"ok": True, "parts": len(results), "accepted": ok, "results": results}
 
 
-@app.post("/api/bind")
+@collaboration.post("/api/bind")
 def bind(u=Depends(user)):
     with s.db() as c:
         if wecom.status(c)["state"] != "online" or u["bound"]:
@@ -881,7 +1398,7 @@ def bind(u=Depends(user)):
         return {"token": s.temp_token(c, u["id"], "bind", 600)}
 
 
-@app.post("/api/unbind")
+@collaboration.post("/api/unbind")
 def unbind(u=Depends(user)):
     with s.db() as c:
         c.execute("UPDATE users SET wecom=NULL WHERE id=?", (u["id"],))
@@ -890,7 +1407,7 @@ def unbind(u=Depends(user)):
     return {"ok": True}
 
 
-@app.post("/api/admin/invite")
+@collaboration.post("/api/admin/invite")
 def issue(form: Login, u=Depends(admin)):
     if s.DEMO:
         raise ValueError("演示库不创建正式账号")
@@ -898,7 +1415,7 @@ def issue(form: Login, u=Depends(admin)):
         return {"token": invite(c, form.name)}
 
 
-@app.post("/api/admin/remove/{uid}")
+@collaboration.post("/api/admin/remove/{uid}")
 def revoke(uid: int, u=Depends(admin)):
     if s.DEMO or uid == u["id"]:
         raise ValueError("不能移除该账号")
@@ -921,6 +1438,8 @@ def revoke(uid: int, u=Depends(admin)):
 
 @app.post("/api/admin/switch/{code}")
 def switch(code: str, on: bool, u=Depends(admin)):
+    if s.PERSONAL and code not in SOURCES:
+        raise HTTPException(403, "个人版仅支持管理采集来源")
     with s.db() as c:
         if code not in s.modules(c):
             raise ValueError("无此模块")
@@ -947,6 +1466,10 @@ def sync(tasks: BackgroundTasks, code: str = "", u=Depends(admin)):
     if editor.lock.locked():
         raise ValueError("正在同步，请稍候")
     tasks.add_task(editor.refresh, [code] if code else None)
+    if s.PERSONAL:
+        from delivery import catch_up
+
+        tasks.add_task(catch_up)
     return {"ok": True}
 
 
@@ -956,3 +1479,6 @@ def enrich(u=Depends(admin)):
         return {"count": editor.enrich()}
     except Exception as e:
         raise ValueError("模型未能完成本批次，已保留原始条目") from e
+
+
+app.include_router(collaboration)

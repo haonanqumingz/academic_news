@@ -14,14 +14,20 @@ from sources import CN, SOURCES, tags
 
 ROOT = Path(__file__).resolve().parent
 DATA = Path(os.getenv("LAB_HOME", ROOT / "runtime")).resolve()
-DEMO = os.getenv("LAB_MODE", "demo") == "demo"
-if os.getenv("LAB_MODE", "demo") not in ("demo", "team"):
-    raise RuntimeError("LAB_MODE 应为 demo 或 team")
-DB = DATA / ("demo.sqlite3" if DEMO else "team.sqlite3")
+_MODE = os.getenv("LAB_MODE", "demo")
+if _MODE not in ("demo", "team", "personal"):
+    raise RuntimeError("LAB_MODE 应为 demo、team 或 personal")
+DEMO = _MODE == "demo"
+PERSONAL = _MODE == "personal"
+DB = DATA / f"{_MODE}.sqlite3"
 TOPICS = {"paper": "专业论文", "ai": "AI 新闻"}
 FEATURES = ["ris", "manual", "favorites", "weekly", "summary", "delivery", "bot"] + list(TOPICS)
 GROUP = 0
 NOTES = json.loads((ROOT / "examples" / "notes.json").read_text("utf-8")) if DEMO else {}
+
+
+def mode():
+    return "personal" if PERSONAL else "demo" if DEMO else "team"
 
 
 def now():
@@ -94,6 +100,9 @@ def rules(c, uid):
 
 def save_rules(c, uid, value):
     c.execute("INSERT OR REPLACE INTO prefs VALUES(?,?)", (uid, pack(value)))
+    if PERSONAL:
+        # Here the one user's AI preference also controls background collection.
+        c.execute("UPDATE switches SET enabled=? WHERE code='ai'", (value["topics"]["ai"]["enabled"],))
 
 
 def modules(c):
@@ -106,7 +115,7 @@ def enabled(c, code):
 
 
 def can_deliver(c, uid):
-    if DEMO or os.getenv("LAB_SEND") != "1" or not enabled(c, "delivery"):
+    if mode() != "team" or os.getenv("LAB_SEND") != "1" or not enabled(c, "delivery"):
         return False
     allowed = os.getenv("LAB_DELIVERY_UIDS")
     return allowed is None or str(uid) in allowed.split(",")
@@ -116,11 +125,10 @@ def init():
     with db() as c:
         c.execute("PRAGMA journal_mode=WAL")
         c.execute("CREATE TABLE IF NOT EXISTS settings_lab(mode TEXT PRIMARY KEY)")
-        mode = "demo" if DEMO else "team"
         row = c.execute("SELECT mode FROM settings_lab").fetchone()
-        if row and row[0] != mode:
-            raise ValueError("拒绝混用演示库与正式库")
-        c.execute("INSERT OR IGNORE INTO settings_lab VALUES(?)", (mode,))
+        if row and row[0] != mode():
+            raise ValueError("不同运行模式不能混用数据库")
+        c.execute("INSERT OR IGNORE INTO settings_lab VALUES(?)", (mode(),))
         c.executescript("""
         CREATE TABLE IF NOT EXISTS users(
          id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, admin INTEGER NOT NULL DEFAULT 0,
@@ -200,6 +208,44 @@ def init():
                 "INSERT OR IGNORE INTO switches VALUES(?,?)",
                 (code, int(code not in ("delivery", "bot", "summary"))),
             )
+        if PERSONAL:
+            c.executemany("INSERT OR IGNORE INTO switches(code,enabled) VALUES(?,1)",
+                          [("adaptive",), ("semantic",), ("explore",)])
+            c.execute("""CREATE TABLE IF NOT EXISTS research_projects(
+                id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, terms TEXT NOT NULL)""")
+            # An explicit NULL means "keep ungrouped". No row means auto-classify.
+            c.execute("""CREATE TABLE IF NOT EXISTS paper_projects(
+                doc INTEGER PRIMARY KEY REFERENCES docs(id) ON DELETE CASCADE,
+                project INTEGER REFERENCES research_projects(id) ON DELETE CASCADE)""")
+            c.execute("CREATE TABLE IF NOT EXISTS reading_folder(path TEXT PRIMARY KEY)")
+            c.execute("""CREATE TABLE IF NOT EXISTS paper_ratings(
+                doc INTEGER PRIMARY KEY REFERENCES docs(id) ON DELETE CASCADE,
+                stars INTEGER NOT NULL CHECK(stars BETWEEN 1 AND 5), updated TEXT NOT NULL)""")
+            c.execute("""CREATE TABLE IF NOT EXISTS zotero_profile(
+                uid INTEGER PRIMARY KEY CHECK(uid=1), enabled INTEGER NOT NULL, profile TEXT NOT NULL)""")
+            c.execute("CREATE TABLE IF NOT EXISTS ablesci_checkins(day TEXT PRIMARY KEY)")
+            c.execute("""CREATE TABLE IF NOT EXISTS ablesci_requests(
+                doc INTEGER PRIMARY KEY REFERENCES docs(id) ON DELETE CASCADE,
+                state TEXT NOT NULL, updated TEXT NOT NULL)""")
+        if PERSONAL and not c.execute("SELECT 1 FROM users").fetchone():
+            c.execute("INSERT INTO users(id,name,admin) VALUES(1,'我',1)")
+            p = default_rules()
+            p["smart_curate"] = False
+            p["profile"] = (
+                "关注机器学习势、分子动力学、第一性原理、声子与界面传热，"
+                "以及 Si、SiC、SiO₂、SOI 和 LDMOS 器件自热。兼顾方法开发和材料应用。"
+            )
+            p["topics"]["paper"].update(
+                any=[
+                    "机器学习势", "分子动力学", "第一性原理", "声子", "热导", "传热", "界面",
+                    "thermal transport", "thermal conduct", "thermal boundary", "interface",
+                    "SiC", "silicon carbide", "SiO2", "silicon dioxide", "SOI", "LDMOS",
+                    "自热", "self-heating",
+                ],
+                preprints=True,
+            )
+            p["topics"]["ai"]["enabled"] = False
+            save_rules(c, 1, p)
         if DEMO and not c.execute("SELECT 1 FROM users").fetchone():
             for n, name in enumerate(("海洋", "林溪"), 1):
                 c.execute("INSERT INTO users(id,name,admin) VALUES(?,?,?)", (n, name, int(n == 1)))
@@ -220,6 +266,13 @@ def init():
                 save_rules(c, uid, p)
             for item in json.loads((ROOT / "examples" / "reading.json").read_text("utf-8")):
                 put(c, item, 0, "sample")
+
+
+def learning_state(c):
+    row = c.execute("SELECT enabled,profile FROM zotero_profile WHERE uid=1").fetchone() if PERSONAL else None
+    if row:
+        return {"enabled": bool(row["enabled"]), "active": json.loads(row["profile"])}
+    return {"enabled": False, "active": None}
 
 
 def clean(item):
@@ -320,9 +373,18 @@ def visible(c, uid, only=None):
         if not switches.get(obj["topic"]):
             continue
         records.setdefault(r["doc"], []).append((r, obj))
-    acts = {}
-    for r in c.execute("SELECT * FROM activities WHERE uid=?", (uid,)):
-        acts.setdefault(r["doc"], {})[r["kind"]] = r["occurred"]
+    acts, ratings = {}, {}
+    personal = PERSONAL and uid == 1
+    act_sql = "SELECT * FROM activities WHERE uid=?"
+    if personal:
+        act_sql = """SELECT a.*,r.stars,r.updated FROM activities a
+            LEFT JOIN paper_ratings r ON a.kind='read' AND a.doc=r.doc WHERE a.uid=?"""
+    for r in c.execute(act_sql, (uid,)):
+        activity = acts.setdefault(r["doc"], {})
+        activity[r["kind"]] = r["occurred"]
+        if personal and r["stars"]:
+            activity["rated"] = r["updated"]
+            ratings[r["doc"]] = r["stars"]
     links = {}
     for clue, paper, owner in c.execute("SELECT * FROM links WHERE owner IN (0,?)", (uid,)):
         if clue in records and paper in records:
@@ -353,6 +415,8 @@ def visible(c, uid, only=None):
             obj["blocked"] = ("手动标记" if marks[doc] else "") if doc in marks else reason
             if not current and not followed:
                 obj["archivedFeed"] = True
+        if personal:
+            obj["rating"] = ratings.get(doc, 0)
         obj.update(
             id=doc,
             code=f"R{doc:04d}",
@@ -407,6 +471,72 @@ def require_doc(c, uid, doc):
     if result is None:
         raise ValueError("内容不存在或不可见")
     return result
+
+
+def reading_paper(obj):
+    return obj.get("type") == obj.get("topic") == "paper" and not obj.get("wx")
+
+
+def _paper_for_update(c, uid, doc):
+    if not PERSONAL or uid != 1:
+        raise ValueError("操作无效")
+    # Serialize rating changes with dismissal and changes of reading state.
+    if not c.in_transaction:
+        c.execute("BEGIN IMMEDIATE")
+    obj = require_doc(c, uid, doc)
+    if not reading_paper(obj):
+        raise ValueError("仅论文可标记阅读状态。")
+    return obj
+
+
+def rate_paper(c, uid, doc, rating):
+    if type(rating) is not int or not 0 <= rating <= 5:
+        raise ValueError("请评 1 至 5 星，或选 0 清除评价。")
+    obj = _paper_for_update(c, uid, doc)
+    if obj["activity"].get("dismiss"):
+        raise ValueError("请先恢复兴趣，再评价这篇论文。")
+    if not obj["activity"].get("read"):
+        raise ValueError("请先将这篇论文标为已读。")
+    if rating == obj["rating"]:
+        return
+    if rating:
+        c.execute(
+            """INSERT INTO paper_ratings(doc,stars,updated) VALUES(?,?,?)
+            ON CONFLICT(doc) DO UPDATE SET stars=excluded.stars, updated=excluded.updated""",
+            (doc, rating, now().isoformat(timespec="microseconds")),
+        )
+    else:
+        c.execute("DELETE FROM paper_ratings WHERE doc=?", (doc,))
+
+
+def mark_reading(c, uid, doc, action, *, clear_rating=None):
+    if action not in ("want", "read", "unmark", "dismiss", "restore"):
+        raise ValueError("操作无效")
+    obj = _paper_for_update(c, uid, doc)
+    if action == "restore":
+        c.execute("DELETE FROM activities WHERE uid=? AND doc=? AND kind='dismiss'", (uid, doc))
+        return
+    if action == "dismiss":
+        # Dismissal revokes download permission, but keeps reading history.
+        c.execute("DELETE FROM activities WHERE uid=? AND doc=? AND kind='want'", (uid, doc))
+        c.execute("INSERT OR IGNORE INTO activities VALUES(?,?,?,?)",
+                  (uid, doc, action, now().isoformat(timespec="microseconds")))
+        return
+    if obj["activity"].get("dismiss"):
+        raise ValueError("请先恢复兴趣，再修改阅读状态。")
+    if action != "read" and obj["rating"]:
+        if clear_rating != obj["rating"]:
+            raise ValueError("这篇论文有阅读评价，请核对并确认清除后再修改状态。")
+        c.execute("DELETE FROM paper_ratings WHERE doc=?", (doc,))
+    # Keep the original timestamp on repeated clicks. A fresh 'want' also
+    # identifies the period in which a one-use download was authorized.
+    c.execute(
+        "DELETE FROM activities WHERE uid=? AND doc=? AND kind IN ('want','read') AND kind<>?",
+        (uid, doc, action),
+    )
+    if action != "unmark":
+        c.execute("INSERT OR IGNORE INTO activities VALUES(?,?,?,?)",
+                  (uid, doc, action, now().isoformat(timespec="microseconds")))
 
 
 def activity(c, uid, doc, kind):

@@ -135,7 +135,10 @@ class LlmTests(unittest.TestCase):
             {"headline": "固态电解质等变机器学习力场研究", "summary": "本文基于第一性原理数据构建了等变机器学习力场，用于模拟固态电解质中的锂离子扩散。"},
             ensure_ascii=False,
         )
-        with patch("llm.requests.post", return_value=_fake_resp({"choices": [{"message": {"content": reply_json}}]})):
+        with (
+            patch("editor.fetch_article_image", return_value=""),
+            patch("llm.requests.post", return_value=_fake_resp({"choices": [{"message": {"content": reply_json}}]})),
+        ):
             res = c2.post(f"/api/doc/{self.doc_id}/summarize", json={})
         self.assertEqual(res.status_code, 200)
         self.assertEqual(res.json()["headline"], "固态电解质等变机器学习力场研究")

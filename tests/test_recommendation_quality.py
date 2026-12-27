@@ -1,0 +1,132 @@
+"""Regression cases for the personal rule list and the pool given to optional curation."""
+
+import datetime as dt
+import tempfile
+import unittest
+from contextlib import ExitStack
+from pathlib import Path
+from unittest.mock import patch
+
+import editions
+import editor
+import store as s
+
+
+class RecommendationQuality(unittest.TestCase):
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        home = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        stack.enter_context(patch.multiple(s, DATA=home, DB=home / "personal.sqlite3", DEMO=False, PERSONAL=True))
+        stack.enter_context(patch("llm.load_config", return_value=None))
+        stack.enter_context(patch("requests.sessions.Session.send", side_effect=AssertionError("offline")))
+        s.init()
+        self.c = stack.enter_context(s.db())
+        self.pref = s.rules(self.c, 1)
+        self.topic = self.pref["topics"]["paper"]
+        self.topic.update(any=["SiC", "thermal boundary conductance"], exclude=["optics"], limit=4)
+
+    def add(self, title, age=0, **kw):
+        date = (s.now().date() - dt.timedelta(days=age)).isoformat()
+        return s.put(self.c, dict(title=title, date=date, type="paper", source="Fixture", **kw), 0, "manual")
+
+    def issue(self, doc, age):
+        editions.record(self.c, 1, "daily", s.now() - dt.timedelta(days=age),
+                        [s.require_doc(self.c, 1, doc)], "web")
+
+    def check(self, expected, **options):
+        for fn in (editor.selection, editor.candidate_pool):
+            with self.subTest(fn=fn.__name__):
+                rows = fn(self.c, 1, self.pref, **options)[0]
+                self.assertEqual([p["id"] for p in rows], expected)
+
+    def test_excluded_abstract_does_not_empty_an_eligible_list(self):
+        target = self.add("SiC thermal boundary conductance")
+        self.add("SiC optics", excerpt="Abstract", evidence="论文摘要")
+        self.check([target])
+
+    def test_relevant_metadata_beats_a_generic_hit_with_a_search_snippet(self):
+        target = self.add("SiC thermal boundary conductance", age=6)
+        generic = self.add("SiC color centers", evidence="联网检索", excerpt="A search result.")
+        self.check([target, generic])
+
+    def test_recent_publication_date_is_not_stronger_than_a_specific_title(self):
+        target = self.add("SiC thermal boundary conductance", age=6)
+        generic = self.add("SiC color centers", journal="Nature")
+        self.check([target, generic])
+
+    def test_repeated_spellings_do_not_multiply_subscription_points(self):
+        self.topic["any"] = ["自热", "Self-heating", "self heating", "TCAD"]
+        specific = self.add("TCAD and self-heating in transistors")
+        redundant = self.add("Self heating / self-heating 自热")
+        self.check([specific, redundant])
+
+    def test_weak_metadata_does_not_outvote_a_title(self):
+        self.topic["any"] = ["SiC", "TCAD", "MOSFET", "Interface"]
+        focused = self.add("SiC hot carrier degradation")
+        weak = self.add("Noise in detectors", journal="TCAD", authors="Interface", summary="MOSFET")
+        self.check([focused, weak])
+
+    def test_versions_share_one_slot_and_dismissal_is_respected(self):
+        name = "Thermal boundary conductance in SiC junctions"
+        journal = self.add(name, doi="10.1234/official")
+        preprint = self.add("Thermal boundary conductance in SiC junctions.", preprint=True,
+                            doi="10.1234/preprint")
+        self.check([journal])
+        s.mark_reading(self.c, 1, preprint, "dismiss")
+        self.check([])
+        s.mark_reading(self.c, 1, preprint, "restore")
+        self.check([journal])
+        self.assertEqual(len(s.visible(self.c, 1)), 2)
+
+    def test_earlier_issue_and_duplicate_title_have_a_bounded_cooldown(self):
+        old = self.add("Thermal boundary conductance in SiC films", age=23)
+        self.issue(old, 22)
+        first = self.add("TCAD simulations of SiC MOSFETs", age=1)
+        self.issue(first, 1)
+        self.add("TCAD simulations of SiC MOSFETs.", preprint=True)
+        other = self.add("TCAD simulations of SiC diodes")
+        self.check([other, old])
+        self.assertEqual(len(s.visible(self.c, 1)), 4)
+
+    def test_distinct_formal_dois_and_similar_material_names_survive(self):
+        ids = [self.add("Thermal boundary conductance in SiC films", doi="10.1234/" + x)
+               for x in ("alpha", "beta")]
+        self.check(ids[::-1])
+
+    def test_cached_picks_do_not_repeat_yesterdays_paper(self):
+        first = self.add("Thermal boundary conductance in SiC films")
+        self.issue(first, 1)
+        other = self.add("Different contacts on SiC")
+        self.pref["smart_curate"] = True
+        picked = {"picked": [{"id": first}, {"id": other}]}
+        with patch("editor.get_curation", return_value=picked):
+            rows, _ = editor.selection(self.c, 1, self.pref)
+        self.assertEqual([p["id"] for p in rows], [other])
+
+    def test_mixed_sources_keep_relevance_when_the_pool_is_small(self):
+        target = self.add("SiC thermal boundary conductance")
+        self.add("SiC color centers", preprint=True)
+        generic = self.add("SiC contacts")
+        items = s.visible(self.c, 1)
+        items[generic]["source"] = "联网检索"
+        rows, _ = editor.candidate_pool(self.c, 1, self.pref, items=items, max_paper=1)
+        self.assertEqual([row["id"] for row in rows], [target])
+
+    def test_curation_keeps_a_new_paper_with_the_same_acronym_but_not_an_old_reference(self):
+        self.pref["smart_curate"] = True
+        s.save_rules(self.c, 1, self.pref)
+        old = self.add("TCAD simulations of SiC diodes")
+        other = self.add("TCAD simulations of SiC MOSFETs")
+        self.add("SiC manuscript with changed title", doi="10.1234/repeat")
+        memory = [{"theme": "TCAD simulations of SiC diodes", "ref": "10.1234/repeat", "doc": old,
+                   "date": (s.now().date() - dt.timedelta(days=1)).isoformat(), "gist": ""}]
+        self.issue(old, 1)
+        self.c.commit()
+        with (patch("llm.load_config", return_value={"model": "mock"}),
+              patch("llm.configured", return_value=True), patch("websearch.configured", return_value=False),
+              patch("editor.recent_memory", return_value=memory),
+              patch("editor.model", return_value=s.pack({"picked": [{"id": other}]})) as model):
+            editor.curate_user(1, force=True)
+        model.assert_called_once()
+        self.assertEqual([r["id"] for r in model.call_args.args[1]["candidates"]], [other])

@@ -5,11 +5,13 @@ import json
 import os
 import re
 import threading
+import unicodedata
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import urlsplit
 
 import requests
 
+import store as s
 from sources import SOURCES, fetch_article_image, fetch_openalex_abstract, read_source
 from store import (
     DEFAULT_PROFILE,
@@ -17,6 +19,7 @@ from store import (
     db,
     enabled,
     fingerprint,
+    learning_state,
     modules,
     now,
     pack,
@@ -85,7 +88,20 @@ def contains(term, text):
     return term in text
 
 
+def reading_exclusion(item):
+    if s.PERSONAL:
+        activity = item.get("activity", {})
+        if activity.get("dismiss"):
+            return "不感兴趣"
+        if activity.get("read"):
+            return "已读"
+    return ""
+
+
 def match(item, pref, active):
+    exclusion = reading_exclusion(item)
+    if exclusion:
+        return False, exclusion, 0
     if item.get("blocked") or item.get("archivedFeed"):
         return False, item.get("blocked") or "已取消订阅", 0
     t = item["topic"]
@@ -118,11 +134,26 @@ def match(item, pref, active):
     if p["any"] and not hits:
         return False, "未匹配关注词", 0
     hits = list(dict.fromkeys(hits + p["must"]))
+    if s.PERSONAL and s.reading_paper(item) and hits:
+        import semantic
+
+        # Keep the user's filter intact. A term in a generated summary, author
+        # or venue is weaker evidence than a match in the paper itself.
+        content = " ".join([item["excerpt"], *item["tags"]]).casefold()
+        concepts = {}
+        for word in hits:
+            key = semantic.term_key(word)
+            value = 2 if contains(word, title) else 1 if contains(word, content) else 0
+            if key not in concepts or value > concepts[key][0]:
+                concepts[key] = (value, word)
+        score = sum(value for value, _ in concepts.values())
+        return True, "、".join(word for _, word in concepts.values()), score
     title_hits = sum(contains(w, title) for w in hits)
     return True, "、".join(hits) or "订阅整个板块", len(hits) + title_hits
 
 
 def _has_abstract(obj):
+    """Candidate ranking accepts search snippets. Paper reviews require a verified abstract."""
     if obj.get("summary"):
         return True
     if obj.get("type") == "paper":
@@ -248,6 +279,14 @@ def get_curation(c, uid, period=None):
         roaming = json.loads(row["roaming_notes"] or "[]")
     except ValueError:
         return None
+    if s.PERSONAL:
+        excluded = {r[0] for r in c.execute(
+            "SELECT doc FROM activities WHERE uid=? AND kind IN ('read','dismiss')", (uid,)
+        )}
+        if excluded:
+            for rows in (picked, rejected, roaming):
+                if isinstance(rows, list):
+                    rows[:] = [r for r in rows if isinstance(r, dict) and r.get("id") not in excluded]
     return {
         "fingerprint": row["fingerprint"],
         "picked": picked if isinstance(picked, list) else [],
@@ -377,8 +416,140 @@ def _matches_pushed_memory(obj, mem_tokens, mem_refs):
     ref = _ref_for(obj).lower()
     if ref and ref in mem_refs:
         return True
+    if not mem_tokens:
+        return False
     toks = _method_tokens(obj.get("title", "") + " " + obj.get("headline", ""))
     return bool(toks & mem_tokens)
+
+
+def learning_signals(c, uid, items, profile=None):
+    """Local rank bonuses, separate from hard rules and from the model prompt."""
+    if uid != 1:
+        return {}
+    if profile is None:
+        state = learning_state(c)
+        if not state["enabled"]:
+            return {}
+        profile = state["active"]
+    import zotero_learning
+
+    signals = {}
+    for obj in items.values():
+        if obj["topic"] == "paper" and obj["type"] == "paper":
+            bonus, reasons = zotero_learning.match(obj, profile)
+            if bonus:
+                signals[obj["id"]] = (bonus, reasons)
+    return signals
+
+
+def feedback_signals(uid, items):
+    if not s.PERSONAL or uid != 1:
+        return {}
+    import reading_feedback
+
+    return reading_feedback.signals(items)
+
+
+def _title_key(obj):
+    """Require a substantial, identical title. Shared acronyms are not paper IDs."""
+    text = unicodedata.normalize("NFKC", obj["title"]).casefold()
+    key = " ".join(re.findall(r"[^\W_]+", text))
+    return key if len(key) >= 20 or len(re.findall(r"[\u3400-\u9fff]", key)) >= 12 else ""
+
+
+def _same_work(a, b):
+    # Called only on papers with matching normalized titles.
+    if a.get("doi") and b.get("doi") and not (a["preprint"] or b["preprint"]):
+        return a["doi"].casefold() == b["doi"].casefold()
+    if a.get("authors") and b.get("authors"):
+        left, right = (set(re.findall(r"\w{2,}", x["authors"].casefold())) for x in (a, b))
+        if left and right and left.isdisjoint(right):
+            return False
+    return True
+
+
+class Ranking:
+    """One local scoring snapshot shared by preview, selection and explanations."""
+
+    def __init__(self, c, uid, items):
+        self.zotero = learning_signals(c, uid, items)
+        self.feedback, self.adaptive, self.semantic = {}, {}, {}
+        self.groups = None
+        self.recent = set()
+        self.explore = self.use_semantic = False
+        if not s.PERSONAL or uid != 1:
+            return
+        import adaptive_weights
+        import research_projects
+        import semantic
+
+        self.groups = research_projects.Groups(c, items)
+        self.recent = recent_pushed_ids(c, uid)
+        self.explore = enabled(c, "explore")
+        self.use_semantic = enabled(c, "semantic")
+        # Previously saved Zotero interests are a shared prior. Reader actions
+        # (including negative votes and source outcomes) stay in their own group.
+        for papers in self.groups.groups.values():
+            if papers:
+                self.feedback.update(feedback_signals(uid, papers))
+                if self.use_semantic:
+                    self.semantic.update(semantic.signals(papers))
+        if enabled(c, "adaptive"):
+            self.adaptive = adaptive_weights.signals(c, items, self.groups)
+
+    def components(self):
+        return (("Zotero", self.zotero), ("阅读反馈", self.feedback),
+                ("自动调权", self.adaptive), ("语义关联", self.semantic))
+
+    def bonus(self, doc):
+        return sum(scores[doc][0] for _, scores in self.components() if doc in scores)
+
+    def screen(self, queue, items, omit, reject):
+        """Apply the same paper safeguards before rule selection and AI curation."""
+        if self.groups is None:
+            return queue
+        earlier = {}
+        for doc, obj in items.items():
+            if doc not in self.recent and doc not in omit and not reading_exclusion(obj):
+                continue
+            if s.reading_paper(obj) and (key := _title_key(obj)):
+                earlier.setdefault(key, []).append(obj)
+        seen = {}
+        # Prefer the published version, then a DOI and a documented abstract.
+        # Filtering the original sequence below preserves a cached model's order.
+        for obj in sorted(queue, key=lambda x: (not x["preprint"], bool(x["doi"]),
+                          _has_abstract(x), x["score"], x["date"]), reverse=True):
+            if not s.reading_paper(obj):
+                continue
+            doc = obj["id"]
+            if doc in self.recent:
+                reject[doc] = "近 21 天已推荐"
+                continue
+            key = _title_key(obj)
+            if not key:
+                continue
+            if any(_same_work(obj, old) for old in earlier.get(key, ())):
+                reject[doc] = "其他版本已处理或已推荐"
+            elif any(_same_work(obj, old) for old in seen.get(key, ())):
+                reject[doc] = "本期已保留同题论文的另一版本"
+            else:
+                seen.setdefault(key, []).append(obj)
+        return [x for x in queue if x["id"] not in reject]
+
+
+def _personal_order(obj, recent_cutoff):
+    # Compare relevance within the same two-week window used for candidate recall.
+    # Metadata-only papers remain eligible when a weak result has a snippet.
+    verified = obj.get("evidence") in ("论文摘要", "论文摘要解读") and bool(obj.get("excerpt"))
+    return (obj["date"] >= recent_cutoff, obj["score"], verified, _has_abstract(obj),
+            obj["date"], obj["id"])
+
+
+def _has_unread_abstracts(items):
+    return not s.DEMO and any(
+        obj["topic"] == "paper" and not reading_exclusion(obj) and _has_abstract(obj)
+        for obj in items.values()
+    )
 
 
 def candidate_pool(c, uid, pref=None, items=None, omit=(), max_paper=50, max_other=15):
@@ -388,6 +559,7 @@ def candidate_pool(c, uid, pref=None, items=None, omit=(), max_paper=50, max_oth
     active = modules(c)
     recent_cutoff = (now().date() - dt.timedelta(days=14)).isoformat()
     wechat_cutoff = (now().date() - dt.timedelta(days=7)).isoformat()
+    ranking = Ranking(c, uid, items)
     pool = []
     reject = {}
     for t in TOPICS:
@@ -408,15 +580,12 @@ def candidate_pool(c, uid, pref=None, items=None, omit=(), max_paper=50, max_oth
             if ch == "wechat" and obj.get("date") and obj["date"] < wechat_cutoff:
                 reject[obj["id"]] = "超过7天的旧公众号线索"
                 continue
-            queue.append(dict(obj, reason=reason, score=score))
+            bonus = ranking.bonus(obj["id"])
+            queue.append(dict(obj, reason=reason, score=score + bonus))
         if t == "paper":
-            import store as _s
-
-            db_has_abstracts = (not _s.DEMO) and any(
-                obj["topic"] == "paper" and _has_abstract(obj)
-                for obj in items.values()
-            )
-            if db_has_abstracts:
+            if ranking.groups is not None:
+                queue = ranking.screen(queue, items, omit, reject)
+            elif _has_unread_abstracts(items):
                 kept = []
                 for x in queue:
                     if not _has_abstract(x):
@@ -433,6 +602,9 @@ def candidate_pool(c, uid, pref=None, items=None, omit=(), max_paper=50, max_oth
                 buckets[_paper_channel(x)].append(x)
 
             for ch, rows in buckets.items():
+                if ranking.groups is not None:
+                    rows.sort(key=lambda x: _personal_order(x, recent_cutoff), reverse=True)
+                    continue
                 rows.sort(
                     key=lambda x: (
                         (x.get("date") or "") >= recent_cutoff,
@@ -462,8 +634,14 @@ def candidate_pool(c, uid, pref=None, items=None, omit=(), max_paper=50, max_oth
                     for x in rows
                     if x["id"] not in picked_ids
                 ]
-                rest.sort(key=lambda x: (x.get("date") or "", x["score"], x["id"]), reverse=True)
+                if ranking.groups is not None:
+                    rest.sort(key=lambda x: _personal_order(x, recent_cutoff), reverse=True)
+                else:
+                    rest.sort(key=lambda x: (x.get("date") or "", x["score"], x["id"]), reverse=True)
                 picked.extend(rest[: max_paper - len(picked)])
+            if ranking.groups is not None:
+                # Channel quotas decide inclusion, not which source is always first.
+                picked.sort(key=lambda x: _personal_order(x, recent_cutoff), reverse=True)
             pool.extend(picked[:max_paper])
             continue
 
@@ -529,13 +707,16 @@ def curate_user(uid, force=False, omit=()):
             if m.get("ref"):
                 mem_refs.add(str(m["ref"]).lower())
         for obj in docs.values():
-            if obj["id"] not in hard_omit and _matches_pushed_memory(obj, mem_tokens, mem_refs):
+            # Shared acronyms such as TCAD do not identify a paper. Keep exact references.
+            tokens = () if s.PERSONAL and s.reading_paper(obj) else mem_tokens
+            if obj["id"] not in hard_omit and _matches_pushed_memory(obj, tokens, mem_refs):
                 hard_omit.add(obj["id"])
         pool, _ = candidate_pool(c, uid, pref=pref, items=docs, omit=hard_omit)
         roaming_pool = [
             x
             for x in docs.values()
             if x.get("evidence") == "科学漫游" and x["id"] not in hard_omit and not x.get("blocked")
+            and not reading_exclusion(x)
         ][:10]
         if not pool:
             return None
@@ -695,12 +876,73 @@ def curate_user(uid, force=False, omit=()):
     }
 
 
-def selection(c, uid, pref=None, items=None, omit=()):
+def _explore(queue, prefs, ranking, recent_cutoff, horizon):
+    """Try one alternative in the final slot of a full, already-filtered paper list."""
+    limit = prefs["limit"]
+    if not ranking.explore or limit < 5 or len(queue) <= limit:
+        return
+    head = queue[:limit]
+    last = head[-1]
+    cutoff = recent_cutoff if last["date"] >= recent_cutoff else horizon
+    if not all(s.reading_paper(p) for p in head) or last.get("activity"):
+        return
+    import semantic
+
+    groups = ranking.groups.by_doc
+    represented = {groups[p["id"]] for p in head[:-1]}
+    # Keep the last paper if it already provides a unique project.
+    if groups[last["id"]] and groups[last["id"]] not in represented:
+        return
+    titles = {p["title"].casefold() for p in head}
+    terms, concepts = set(), set()
+    for title in titles:
+        hits, topics = semantic.title_topics(title, prefs["any"])
+        terms.update(hits)
+        concepts.update(topics)
+    alternative = None
+    for pos in range(limit, len(queue)):
+        paper = queue[pos]
+        doc = paper["id"]
+        if not s.reading_paper(paper) or paper.get("activity"):
+            continue
+        # Do not give up more than one title match for variety.
+        if last["score"] - paper["score"] > 2:
+            continue
+        if last["date"] >= cutoff > paper["date"]:
+            continue
+        if any(scores.get(doc, (0,))[0] < 0 for _, scores in ranking.components()):
+            continue
+        title = paper["title"].casefold()
+        if title in titles:
+            continue
+        if groups[doc] and groups[doc] not in represented:
+            alternative = pos, "来自本期尚未覆盖的科研项目"
+            break
+        if alternative is None:
+            hits, topics = semantic.title_topics(title, prefs["any"])
+            if hits - terms:
+                alternative = pos, "命中了本期其他论文题名未覆盖的关注词"
+            elif topics - concepts and ranking.semantic.get(doc, (0,))[0] > 0:
+                alternative = pos, "新主题与你在同一组的阅读偏好有关"
+            if alternative and not ranking.groups.projects:
+                break
+    if alternative is not None:
+        pos, reason = alternative
+        # The queue holds copies. Never persist a project name or a feedback label.
+        queue[pos]["exploration"] = reason
+        queue[limit - 1], queue[pos] = queue[pos], last
+
+
+def selection(c, uid, pref=None, items=None, omit=(), *, ranking=None):
     pref = pref or rules(c, uid)
     if items is None:
         items = visible(c, uid)
+    if ranking is None:
+        ranking = Ranking(c, uid, items)
     active = modules(c)
-    recent_cutoff = (now().date() - dt.timedelta(days=3)).isoformat()
+    today = now().date()
+    recent_cutoff = (today - dt.timedelta(days=3)).isoformat()
+    horizon = (today - dt.timedelta(days=14)).isoformat()
 
     # Use today's Stage 1 LLM curation when available for this user (count decided by AI, up to 12).
     if uid and pref.get("smart_curate", True):
@@ -720,8 +962,16 @@ def selection(c, uid, pref=None, items=None, omit=()):
                 selected.append(dict(obj, reason=row.get("reason") or "智能精筛", score=score + 100))
                 if len(selected) >= 12:
                     break
+            reject = {}
+            selected = ranking.screen(selected, items, omit, reject)
             if selected:
-                reject = {}
+                if any(scores for _, scores in ranking.components()):
+                    # Reorder only the papers chosen by the model. Preserve all other slots.
+                    slots = [i for i, x in enumerate(selected) if x["type"] == "paper"]
+                    papers = [selected[i] for i in slots]
+                    papers.sort(key=lambda x: ranking.bonus(x["id"]), reverse=True)
+                    for i, paper in zip(slots, papers):
+                        selected[i] = paper
                 for obj in items.values():
                     if obj["id"] in picked_ids or obj["id"] in omit:
                         continue
@@ -740,31 +990,34 @@ def selection(c, uid, pref=None, items=None, omit=()):
             if not ok:
                 reject[obj["id"]] = reason
                 continue
-            queue.append(dict(obj, reason=reason, score=score))
+            bonus = ranking.bonus(obj["id"])
+            queue.append(dict(obj, reason=reason, score=score + bonus))
         if t == "paper":
-            import store as _s
-
-            db_has_abstracts = (not _s.DEMO) and any(
-                obj["topic"] == "paper" and _has_abstract(obj) for obj in items.values()
-            )
-            if db_has_abstracts:
+            if ranking.groups is not None:
+                queue = ranking.screen(queue, items, omit, reject)
+            elif _has_unread_abstracts(items):
                 with_abs = [x for x in queue if _has_abstract(x)]
                 for x in queue:
                     if not _has_abstract(x):
                         reject[x["id"]] = "暂无摘要，已顺延"
                 queue = with_abs
-        queue.sort(
-            key=lambda x: (
-                _has_abstract(x),
-                (x.get("date") or "") >= recent_cutoff,
-                x["score"],
-                x["date"],
-                bool(x["summary"]),
-                x["id"],
-            ),
-            reverse=True,
-        )
+        if t == "paper" and ranking.groups is not None:
+            queue.sort(key=lambda x: _personal_order(x, horizon), reverse=True)
+        else:
+            queue.sort(
+                key=lambda x: (
+                    _has_abstract(x),
+                    (x.get("date") or "") >= recent_cutoff,
+                    x["score"],
+                    x["date"],
+                    bool(x["summary"]),
+                    x["id"],
+                ),
+                reverse=True,
+            )
         limit = pref["topics"][t]["limit"]
+        if t == "paper":
+            _explore(queue, pref["topics"][t], ranking, recent_cutoff, horizon)
         selected.extend(queue[:limit])
         for item in queue[limit:]:
             reject[item["id"]] = "超出条数"
@@ -783,18 +1036,25 @@ def week(c, uid, day=None):
         upper = (end + dt.timedelta(days=1)).isoformat()
     docs = visible(c, uid)
     entries = {}
+    labels = {"share": "分享", "save": "收藏"}
+    if s.PERSONAL:
+        labels.update(want="想读", read="已读")
     for r in c.execute(
         """SELECT a.*,u.name FROM activities a JOIN users u ON u.id=a.uid
         WHERE occurred>=? AND occurred<? AND ((?=0 AND kind='share') OR uid=?) ORDER BY occurred DESC""",
         (lower, upper, uid, uid),
     ):
         id_ = r["doc"]
-        if id_ not in docs:
+        if id_ not in docs or r["kind"] not in labels:
             continue
         item = entries.setdefault(id_, dict(docs[id_], actions=[], occurred=r["occurred"]))
         item["actions"].append(
-            (r["name"] + " 分享") if uid == 0 else ("分享" if r["kind"] == "share" else "收藏")
+            (r["name"] + " 分享") if uid == 0 else labels[r["kind"]]
         )
+    if s.PERSONAL:
+        for item in entries.values():
+            item.pop("rating", None)
+            item["activity"] = {k: v for k, v in item["activity"].items() if k in labels}
     topics = {t: sum(x["topic"] == t for x in entries.values()) for t in TOPICS}
     return {"start": str(start), "end": str(end), "counts": topics, "entries": list(entries.values())}
 
@@ -919,10 +1179,17 @@ def _fetch_wechat_body(url):
         return ""
 
 
+def _can_summarize(item):
+    if not (item.get("excerpt") or "").strip():
+        return False
+    if item["type"] != "paper":
+        return True
+    # Older imports marked long search snippets as abstracts.
+    return item.get("evidence") == "论文摘要" and not str(item.get("source") or "").startswith("联网检索")
+
+
 def summarize(item, uid=None, profile=""):
-    if not item["excerpt"] or (
-        item["type"] == "paper" and item["evidence"] not in ("论文摘要", "联网检索")
-    ):
+    if not _can_summarize(item):
         raise ValueError("缺少可用摘要")
     if uid is not None:
         reader_profile = (profile or "").strip() or DEFAULT_PROFILE
@@ -965,15 +1232,13 @@ def summarize(item, uid=None, profile=""):
     return model(prompt, {k: item[k] for k in ("source", "title", "excerpt")})
 
 
-def _ensure_paper_abstract(c, obj):
-    if obj["type"] != "paper" or (obj["excerpt"] and obj["evidence"] == "论文摘要"):
-        return obj
-    if not obj.get("doi"):
+def _ensure_paper_abstract(c, obj, uid):
+    if obj["type"] != "paper" or _can_summarize(obj) or not obj.get("doi"):
         return obj
     abstract = fetch_openalex_abstract(obj["doi"])
     if not abstract:
         return obj
-    updated = dict(obj, excerpt=abstract, evidence="论文摘要")
+    updated = dict(obj, source="OpenAlex", excerpt=abstract, evidence="论文摘要")
     put(
         c,
         {
@@ -981,14 +1246,15 @@ def _ensure_paper_abstract(c, obj):
             for k in ("topic", "type", "source", "journal", "title", "url", "doi", "date", "authors", "excerpt", "evidence")
             if k in updated
         },
-        0 if not obj.get("private") else 0,
+        uid if obj["private"] else 0,
         "openalex",
     )
     return updated
 
 
 def _ensure_doc_image(c, obj):
-    if obj.get("image") or not obj.get("url") or not obj.get("id"):
+    # doc_images is shared across owners of the same DOI.
+    if obj.get("private") or obj.get("image") or not obj.get("url") or not obj.get("id"):
         return obj
     row = c.execute("SELECT image FROM doc_images WHERE doc=?", (obj["id"],)).fetchone()
     if row is not None:
@@ -998,10 +1264,9 @@ def _ensure_doc_image(c, obj):
     return dict(obj, image=img) if img else obj
 
 
-def _prepare_for_summary(c, obj):
+def _prepare_for_summary(c, obj, uid):
     obj = _ensure_doc_image(c, obj)
-    if obj["type"] == "paper" and (not obj["excerpt"] or obj["evidence"] != "论文摘要") and obj.get("doi"):
-        obj = _ensure_paper_abstract(c, obj)
+    obj = _ensure_paper_abstract(c, obj, uid)
     if (obj.get("wx") or obj["type"] == "clue") and obj.get("url"):
         body = _fetch_wechat_body(obj["url"])
         if body:
@@ -1018,16 +1283,14 @@ def summarize_doc(uid, doc_id):
         if not use_personal and not (enabled(c, "summary") and model_ready()):
             raise ValueError("请先在「订阅设置 → 个人大模型 API」中配置你自己的模型 API")
         obj = require_doc(c, uid, doc_id)
-        obj = _prepare_for_summary(c, obj)
+        obj = _prepare_for_summary(c, obj, uid)
         profile = (rules(c, uid).get("profile") or "") if uid else ""
-    if not obj["excerpt"] or (
-        obj["type"] == "paper" and obj["evidence"] not in ("论文摘要", "联网检索")
-    ):
+    if not _can_summarize(obj):
         raise ValueError("该条目暂无可核实的原文摘要或正文，无法生成 AI 解读")
     parsed = summarize(obj, uid=uid if use_personal else None, profile=profile)
     if isinstance(parsed, str):
         parsed = {"headline": "", "summary": parsed}
-    owner = uid if use_personal else 0
+    owner = uid if use_personal or obj["private"] else 0
     model_tag = cfg["model"] if use_personal and cfg else os.getenv("LAB_MODEL", "")
     stored = pack(parsed) if parsed.get("headline") else parsed["summary"]
     with db() as c:
@@ -1094,14 +1357,15 @@ def enrich_user(uid, limit=15, extra_ids=None, force_curate=False):
                 seen.add(obj["id"])
                 ordered.append(obj)
         for doc_id in extra_ids or []:
-            if doc_id in docs and doc_id not in seen:
+            if doc_id in docs and doc_id not in seen and not docs[doc_id]["activity"].get("dismiss"):
                 seen.add(doc_id)
                 ordered.append(docs[doc_id])
         # Also fetch missing cover images once for morning brief items (even if summary is already cached).
         need_img = [
             obj
             for obj in ordered[:limit]
-            if not obj.get("image")
+            if not obj.get("private")
+            and not obj.get("image")
             and obj.get("url")
             and c.execute("SELECT 1 FROM doc_images WHERE doc=?", (obj["id"],)).fetchone() is None
         ]
@@ -1124,10 +1388,8 @@ def enrich_user(uid, limit=15, extra_ids=None, force_curate=False):
 
     def _one(obj):
         with db() as c:
-            prepared = _prepare_for_summary(c, obj)
-        if not prepared["excerpt"] or (
-            prepared["type"] == "paper" and prepared["evidence"] not in ("论文摘要", "联网检索")
-        ):
+            prepared = _prepare_for_summary(c, obj, uid)
+        if not _can_summarize(prepared):
             return 0
         parsed = summarize(prepared, uid=uid, profile=profile)
         stored = pack(parsed) if parsed.get("headline") else parsed["summary"]
@@ -1160,11 +1422,7 @@ def enrich(limit=10):
             items = visible(c, 0)
             for uid in [0] + active_users:
                 for obj in selection(c, uid, items=items)[0]:
-                    if (
-                        obj["excerpt"]
-                        and not obj["summary"]
-                        and (obj["type"] != "paper" or obj["evidence"] == "论文摘要")
-                    ):
+                    if _can_summarize(obj) and not obj["summary"]:
                         order[obj["id"]] = obj
     for obj in list(order.values())[:limit]:
         with db() as c:
