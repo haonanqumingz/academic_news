@@ -177,17 +177,46 @@ def _digest(day, papers, guide, mode, *, compact=False):
     return "\n\n".join(parts)
 
 
+def _post_guide(note, *, compact=False):
+    if not isinstance(note, dict):
+        return ""
+    summary, relevance = note.get("summary"), note.get("relevance")
+    if not all(isinstance(v, str) and len(v) <= 150 and v.strip() for v in (summary, relevance)):
+        return ""
+    lead = " ｜ AI 导读 · 基于推文节选\n\n**主要内容**　" + _escape(summary.strip())
+    advice = _escape(relevance.strip())
+    results = note.get("results")
+    if (not compact and isinstance(results, str) and len(results) <= 240
+            and results.isprintable() and results.strip()):
+        return lead + f"\n\n**关键结果**　{_escape(results.strip())}\n\n**科研建议**　{advice}"
+    return lead + "\n\n**参考价值**　" + advice
+
+
 def append_posts(body, posts):
-    """Keep the paper digest intact, and only append complete public links."""
-    count = 0
+    """Keep links first, then both basic guides, then whole quantitative results."""
+    heading = "\n\n---\n\n**公众号精选**"
+    remaining = MAX_BYTES - len((body + heading).encode())
+    entries = []
     for post in posts[:2]:
         title = _escape(post["title"])
         entry = f"\n\n[{title}]({post['link']})  \n{_escape(post['source'])} · {post['date']}"
-        draft = body + ("\n\n---\n\n**公众号精选**" if not count else "") + entry
-        if len(draft.encode()) <= MAX_BYTES:
-            body = draft
-            count += 1
-    return body, count
+        size = len(entry.encode())
+        if size <= remaining:
+            entries.append((entry, post.get("guide")))
+            remaining -= size
+    if entries:
+        body += heading
+    guides = [""] * len(entries)
+    for compact in (True, False):
+        for i, (_, note) in enumerate(entries):
+            guide = _post_guide(note, compact=compact)
+            extra = len(guide.encode()) - len(guides[i].encode())
+            if extra <= remaining:
+                guides[i] = guide
+                remaining -= extra
+    for (entry, _), guide in zip(entries, guides):
+        body += entry + guide
+    return body, len(entries)
 
 
 def render(day, papers, mode, guide=None):

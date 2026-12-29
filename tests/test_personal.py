@@ -1,6 +1,7 @@
 """Offline personal desktop checks with an isolated data directory and no live services."""
 
 import datetime as dt
+import json
 import os
 import tempfile
 import unittest
@@ -49,6 +50,226 @@ class PersonalTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.headers["referrer-policy"], "no-referrer")
         self.assertNotIn("offline-launch", response.headers["set-cookie"])
 
+    async def test_personal_settings_navigation_and_independent_saves(self):
+        """Optional browser test. Route the real frontend to the isolated ASGI app."""
+        try:
+            from playwright.async_api import async_playwright
+        except ImportError:
+            self.skipTest("Playwright is not installed")
+        await self.open_app()
+        writes, errors = [], []
+        mobile = {"configured": True, "enabled": False, "format": "links"}
+
+        async def intercept(route):
+            request = route.request
+            base = str(self.api.base_url).rstrip("/")
+            if not request.url.startswith(base + "/"):
+                errors.append("unexpected external request")
+                return await route.abort()
+            path = request.url[len(base):]
+            if request.method == "POST":
+                data = request.post_data_json
+                writes.append((path, data))
+                if path == "/api/mobile/config":
+                    mobile.update({key: value for key, value in data.items() if key != "sendkey"})
+                    return await route.fulfill(json=mobile)
+                if path == "/api/reading/notes":
+                    return await route.fulfill(json={"configured": bool(data["folder"]), **data})
+                return await route.abort()
+            if path == "/api/reading/settings":
+                return await route.fulfill(json={"notes": {"folder": ""}, "mobile": mobile})
+            result = await self.api.get(path)
+            await route.fulfill(status=result.status_code, body=result.content,
+                                content_type=result.headers.get("content-type", ""))
+
+        async with async_playwright() as pw:
+            if not Path(pw.chromium.executable_path).is_file():
+                self.skipTest("Playwright Chromium is not installed")
+            browser = await pw.chromium.launch()
+            page = await browser.new_page()
+            page.set_default_timeout(5000)
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            await page.route("**/*", intercept)
+            await page.goto(str(self.api.base_url).rstrip("/") + "/")
+            await page.click('.masthead-nav [data-nav="prefs"]')
+            await page.fill("#paperTerms", "urban heat island")
+
+            async def navigate(name):
+                await page.click(f'.settings-nav [data-act="go:{name}"]')
+                await page.wait_for_selector(f'.settings-nav [aria-current][data-act="go:{name}"]')
+
+            await navigate("admin")
+            await navigate("wechat")
+            await page.click('[data-act="wxQuick"]')
+            self.assertEqual(await page.locator(".wx-finder").count(), 1)
+            await page.keyboard.press("Escape")
+            await navigate("push")
+            await page.check("#mobileEnabled")
+            guides = page.locator("#mobileWechatGuides")
+            self.assertFalse(await guides.is_checked())
+            self.assertTrue(await guides.is_disabled())
+            await page.select_option("#mobileFormat", "deepseek")
+            self.assertTrue(await guides.is_disabled())
+            await page.check("#mobileWechatPosts")
+            self.assertTrue(await guides.is_enabled())
+            self.assertFalse(await guides.is_checked())
+            for parent in ("#mobileEnabled", "#mobileWechatPosts"):
+                await guides.check()
+                await page.uncheck(parent)
+                self.assertTrue(await guides.is_disabled())
+                self.assertFalse(await guides.is_checked())
+                await page.check(parent)
+            await guides.check()
+            await page.select_option("#mobileFormat", "review")
+            self.assertTrue(await guides.is_disabled())
+            self.assertFalse(await guides.is_checked())
+            await page.select_option("#mobileFormat", "deepseek")
+            await page.check("#mobileWechatSubscriptions")
+            await guides.check()
+            self.assertEqual(await page.locator("#notesFolder").count(), 0)
+            # Dismiss an unsaved-change prompt. The live form must survive.
+            await page.click('.settings-nav [data-act="go:tools"]')
+            self.assertTrue(await page.is_checked("#mobileEnabled"))
+            # A dismissed consent dialog must not authorize a call or send the new settings.
+            await page.click('[data-act="mobileSave"]')
+            self.assertEqual(writes, [])
+            confirmations = []
+
+            async def accept(dialog):
+                confirmations.append(dialog.message)
+                await dialog.accept()
+
+            page.on("dialog", accept)
+            await page.click('[data-act="mobileSave"]')
+            await page.wait_for_selector("#mobileFeedback:text('推送设置已保存')")
+            self.assertTrue(await guides.is_checked())
+            self.assertEqual(len(confirmations), 1)
+            self.assertIn("推文中文导读", confirmations[0])
+            self.assertIn("正文节选", confirmations[0])
+            await guides.uncheck()
+            await page.click('[data-act="mobileToday"]')
+            await page.wait_for_selector("#mobileFeedback:text('请先保存推送设置')")
+            await guides.check()
+            await page.click('[data-act="mobileSave"]')
+            await page.wait_for_selector("#mobileFeedback:text('推送设置已保存')")
+            self.assertEqual(len(confirmations), 1)
+            await navigate("tools")
+            await page.fill("#notesFolder", "example")
+            self.assertEqual(await page.locator("#mobileKey").count(), 0)
+            await page.click('[data-act="readingFolderSave"]')
+            await page.wait_for_selector("#notesFeedback:text('已保存')")
+            await navigate("models")
+            await page.set_viewport_size({"width": 360, "height": 800})
+            await navigate("prefs")
+            self.assertEqual(await page.input_value("#paperTerms"), "urban heat island")
+            self.assertTrue(await page.evaluate("document.documentElement.scrollWidth <= innerWidth"))
+            self.assertEqual([path for path, _ in writes], ["/api/mobile/config"] * 2 + ["/api/reading/notes"])
+            self.assertTrue(writes[0][1]["enabled"])
+            self.assertTrue(writes[0][1]["wechatGuides"])
+            self.assertTrue(writes[0][1]["wechatSubscriptions"])
+            self.assertEqual(writes[2][1], {"folder": "example"})
+            self.assertEqual(errors, [])
+            await browser.close()
+
+    def legacy_interests(self):
+        with s.db() as c:
+            c.execute("DELETE FROM switches WHERE code='topic_search'")
+            c.executemany("UPDATE switches SET enabled=1 WHERE code=?", [(code,) for code in s.SOURCES])
+            rules = s.rules(c, 1)
+            rules.pop("search_mode", None)  # Pre-topic profiles never enabled bilingual queries.
+            rules["topics"]["paper"]["any"] = ["SiC", "界面热导", "phonon"]
+            rules["profile"] = "自定义材料课题"
+            s.save_rules(c, 1, rules)
+        s.init()
+
+    async def test_library_translation_is_explicit_public_only_and_reusable(self):
+        self.legacy_interests()
+        with s.db() as c:
+            doc = s.put(c, dict(type="paper", title="Phonon transport", doi="10.1234/paper",
+                              excerpt="We measured phonon transport.", evidence="论文摘要"), 0, "openalex")
+            s.mark_reading(c, 1, doc, "read")
+        path = "/api/library/translate"
+        request = dict(docs=[doc])
+        reply = json.dumps(dict(papers={"1": dict(heading="声子输运", abstract_zh="我们测量了声子输运。")}))
+        with (patch("mobile_push.mobile_review._deepseek", return_value=reply) as model,
+              patch("mobile_push._post") as send,
+              patch.object(server.editor, "trigger_enrich_user")):
+            self.assertNotEqual((await self.api.post(path, json=request)).status_code, 200)
+            await self.open_app()
+            for invalid in ([True], [], [doc, doc], ["1"], list(range(1, 7)), [9999]):
+                self.assertNotEqual((await self.api.post(path, json=dict(docs=invalid))).status_code, 200)
+            self.assertNotEqual((await self.api.post(path, json=dict(request, title="untrusted"))).status_code, 200)
+            initial = (await self.api.get("/api/dashboard")).json()["items"][0]
+            self.assertTrue(initial["canTranslateLibrary"])
+            model.assert_not_called()
+            result = (await self.api.post(path, json=request)).json()
+            self.assertFalse(result["remaining"])
+            self.assertEqual(result["guides"][str(doc)]["heading"], "声子输运")
+            self.assertEqual(result, (await self.api.post(path, json=request)).json())
+            s.init()
+            item = (await self.api.get("/api/dashboard")).json()["items"][0]
+            self.assertEqual(item["title"], "Phonon transport")
+            self.assertEqual(item["activity"], initial["activity"])
+            self.assertEqual(item["libraryGuide"]["abstract_zh"], "我们测量了声子输运。")
+            model.assert_called_once()
+            system, payload = model.call_args.args
+            self.assertEqual(system, server.mobile_push.mobile_review._PROMPT)
+            self.assertEqual(json.loads(payload), {"1": dict(title="Phonon transport",
+                                                             abstract="We measured phonon transport.")})
+            send.assert_not_called()
+        with s.db() as c:
+            for table in ("editions", "daily_guides", "mobile_outbox", "mobile_push_history"):
+                self.assertFalse(c.execute("SELECT * FROM " + table).fetchall())
+
+    async def test_search_preview_legacy_opt_in_undo_and_bounded_public_terms(self):
+        self.legacy_interests()
+        await self.open_app()
+        with s.db() as c:
+            saved = s.rules(c, 1)
+            self.assertIsNone(s.search_phrases(c))
+        plan = (await self.api.post("/api/query-preview", json={
+            "words": ["界面热导", "星系演化"], "bilingual": True, "interests": ["SiC", "界面热导"],
+        })).json()
+        self.assertIn("thermal boundary conductance", plan["added"])
+        self.assertIn("galaxy evolution", plan["added"])
+        self.assertNotIn("thermal conductivity", plan["added"])
+        self.assertEqual(plan["support"], ["SiC"])
+        self.assertIn('all:"galaxy evolution"', plan["queries"]["arxiv"][0])
+        draft = dict(saved, search_mode="bilingual", query_terms=["界面热导", "星系演化"])
+        self.assertEqual((await self.api.post("/api/rules?preview=true", json=draft)).status_code, 200)
+        with s.db() as c:
+            self.assertIsNone(s.search_phrases(c))
+        self.assertEqual((await self.api.post("/api/rules", json=draft)).status_code, 200)
+        with s.db() as c:
+            self.assertEqual(s.search_phrases(c), plan["terms"])
+            self.assertEqual(s.rules(c, 1)["topics"], saved["topics"])
+            self.assertFalse(s.enabled(c, "topic_search"))
+            self.assertIn("wxmat", s.collection_sources(c))
+        for words in [["http://example.org"], ["a@b.com"], ["X"] * 19]:
+            bad = dict(draft, query_terms=words)
+            self.assertIn((await self.api.post("/api/rules", json=bad)).status_code, (400, 422))
+        self.assertEqual((await self.api.post("/api/rules", json=dict(draft, search_mode="default"))).status_code, 200)
+        with s.db() as c:
+            self.assertIsNone(s.search_phrases(c))
+            self.assertEqual(s.rules(c, 1), saved)
+
+    async def test_vote_can_be_undone_and_does_not_write_paper_feedback(self):
+        self.legacy_interests()
+        await self.open_app()
+        with s.db() as c:
+            post = s.put(c, dict(type="clue", topic="paper", title="界面热导案例",
+                                 source=s.SOURCES["wxmat"][0], date=s.now().date().isoformat(),
+                                 url="https://mp.weixin.qq.com/s/"+"a"*22), 0, "wxmat")
+            paper = s.put(c, dict(type="paper", title="Test paper"), 0, "openalex")
+        for value in [1, -1, 0]:
+            result = await self.api.post(f"/api/wechat/posts/{post}/vote", json={"vote":value})
+            self.assertEqual(result.json(), {"vote": value})
+            with s.db() as c:
+                self.assertEqual(s.require_doc(c, 1, post)["wxVote"], value)
+                self.assertEqual(c.execute("SELECT count(*) FROM activities").fetchone()[0], 0)
+        result = await self.api.post(f"/api/wechat/posts/{paper}/vote", json={"vote":1})
+        self.assertGreaterEqual(result.status_code, 400)
+
     async def test_only_loopback_link_can_issue_a_session(self):
         self.assertTrue((await self.api.get("/api/mode")).json()["personal"])
         self.assertEqual((await self.api.get("/api/dashboard")).status_code, 401)
@@ -78,8 +299,22 @@ class PersonalTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(view["user"]["admin"])
         self.assertFalse(view["items"] or view["personal"] or view["today"] or view["outbound"])
         rules = view["rules"]
+        self.assertEqual(rules["search_mode"], "bilingual")
         self.assertTrue(rules["topics"]["paper"]["preprints"])
-        self.assertIn("SiC", rules["topics"]["paper"]["any"])
+        self.assertEqual(rules["topics"]["paper"]["any"], [])
+        self.assertEqual(rules["topics"]["paper"]["sources"], [])
+        self.assertFalse(rules["profile"] or rules["topics"]["paper"]["clues"])
+        self.assertTrue(view["modules"]["topic_search"])
+        self.assertFalse(view["wechat"]["builtins"] or view["wechat"]["subscriptions"])
+        self.assertFalse(any(view["modules"][code] for code in wxfeeds.BUILTIN))
+        self.assertFalse(any(source["kind"] == "wechat" for source in view["sources"]))
+        self.assertEqual(
+            {v["code"]: v["name"] for v in view["sources"] if v["topic"] == "paper"},
+            {"arxiv": "arXiv", "openalex": "OpenAlex"},
+        )
+        self.assertTrue(view["modules"]["arxiv"] and view["modules"]["openalex"])
+        with s.db() as c:
+            self.assertEqual(s.collection_sources(c), {})
         self.assertFalse(view["modules"]["ai"] or rules["topics"]["ai"]["enabled"])
         self.assertFalse(view["llm"]["autoDaily"] or rules["smart_curate"])
         rules["topics"]["ai"]["enabled"] = True
@@ -155,9 +390,39 @@ class PersonalTests(unittest.IsolatedAsyncioTestCase):
         with s.db() as c:
             self.assertFalse(s.visible(c, 1)[doc]["has_private"])
 
+    async def test_auto_catalog_checks_more_sources_without_fetching_feeds(self):
+        await self.open_app()
+        page, prefix = wx_directory.LISTS[wx_directory.BEST]
+        file = "d" * 40 + ".xml"
+
+        def fetch(url, **kwargs):
+            if url != page:
+                raise OSError("offline")
+            return f'<opml><body><outline text="海洋考古" xmlUrl="{prefix}{file}"/></body></opml>'.encode()
+
+        with patch.object(wx_directory.sources, "fetch", side_effect=fetch) as directory, \
+                patch.object(public_wechat, "_download") as download:
+            reply = await self.api.post("/api/wechat/catalog?auto=true", json={})
+            self.assertEqual(reply.status_code, 200)
+            found = reply.json()
+            key = next(key for key, name in found["catalog"].items() if name == "海洋考古")
+            self.assertEqual(found["providers"][key], wx_directory.BEST)
+            self.assertNotIn(prefix, reply.text)
+            directory.reset_mock()
+            self.assertEqual((await self.api.post("/api/wechat/catalog?auto=true", json={})).json(), found)
+            directory.assert_not_called()
+            await self.api.post("/api/wechat/catalog", json={})
+            self.assertIn(page, [entry.args[0] for entry in directory.call_args_list])
+            download.assert_not_called()
+        with s.db() as c:
+            self.assertEqual(wxfeeds.subscriptions(c, 1), [])
+
     async def test_external_directory_refresh_preserves_unavailable_lists_and_direct_rss(self):
         await self.open_app()
-        original = (await self.api.get("/api/dashboard")).json()["wechat"]
+        view = (await self.api.get("/api/dashboard")).json()
+        view["rules"]["topics"]["paper"]["any"] = ["界面热导"]
+        self.assertEqual((await self.api.post("/api/rules", json=view["rules"])).status_code, 200)
+        original = view["wechat"]
         self.assertIn("学术之友", original["catalog"].values())
         self.assertIn("计算材料学", original["catalog"].values())
         self.assertIn(wx_directory.XLAB, original["providers"].values())
@@ -170,7 +435,12 @@ class PersonalTests(unittest.IsolatedAsyncioTestCase):
 
         with patch.object(wx_directory.sources, "fetch", side_effect=page):
             refresh = await self.api.post("/api/wechat/catalog", json={})
-        self.assertEqual(set(refresh.json()["failed"]), {"Wechat-Scholar", wx_directory.XLAB})
+        self.assertEqual(set(refresh.json()["failed"]), {"Wechat-Scholar", wx_directory.XLAB, wx_directory.BEST})
+        with patch.object(wx_directory.sources, "fetch") as fetch:
+            repeat = await self.api.post("/api/wechat/catalog?auto=true", json={})
+            fetch.assert_not_called()
+        self.assertEqual(refresh.json(), repeat.json())
+        self.assertIn("公开热学", repeat.json()["catalog"].values())
         current = (await self.api.get("/api/dashboard")).json()["wechat"]
         self.assertIn(wx_directory.XLAB, current["providers"].values())
         self.assertNotIn("伪造", current["catalog"].values())
@@ -189,14 +459,26 @@ class PersonalTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(wxfeeds.subscriptions(c, 1)), 2)
             self.assertEqual(len(s.visible(c, 0)), 0)
 
+    async def test_legacy_accounts_keep_saved_interests_and_builtin_sources(self):
+        self.legacy_interests()
+        await self.open_app()
+        view = (await self.api.get("/api/dashboard")).json()
+        self.assertNotIn("topic_search", view["modules"])
+        self.assertEqual(view["rules"]["topics"]["paper"]["any"], ["SiC", "界面热导", "phonon"])
+        self.assertEqual(view["rules"]["profile"], "自定义材料课题")
+        built = "gh_41c13c76eca8.xml"
+        self.assertTrue(view["wechat"]["builtins"][built]["active"])
+        response = await self.api.post("/api/wechat/follow", json=dict(feed=built, topic="paper"))
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("已内置", response.json()["detail"])
+
     async def test_personal_account_filters_at_sync_and_rechecks_changes(self):
         await self.open_app()
         view = (await self.api.get("/api/dashboard")).json()
-        account = view["wechat"]
-        built = next(iter(account["builtins"]))
         follow = "/api/wechat/follow"
-        self.assertEqual((await self.api.post(follow, json=dict(feed=built, topic="paper"))).status_code, 400)
-        feed = next(k for k in wxfeeds.account_ids() if k not in account["builtins"])
+        feed = "gh_41c13c76eca8.xml"
+        self.assertEqual(view["wechat"]["catalog"][feed], "材料人")
+        self.assertNotIn(feed, view["wechat"]["builtins"])
         prefs = view["rules"]
         topic = prefs["topics"]["paper"]
         topic.update(any=["界面热导"], exclude=["综述"], must=["SiC"])
@@ -269,7 +551,8 @@ class PersonalTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(c.execute("SELECT mode FROM settings_lab").fetchone()[0], "personal")
             self.assertEqual(c.execute("SELECT count(*) FROM users").fetchone()[0], 1)
             self.assertFalse(c.execute("SELECT 1 FROM evidence").fetchone())
-        self.assertEqual((await self.api.post("/api/admin/switch/prl?on=false")).status_code, 200)
+        self.assertEqual((await self.api.post("/api/admin/switch/prl?on=true")).status_code, 403)
+        self.assertEqual((await self.api.post("/api/admin/switch/openalex?on=false")).status_code, 200)
 
     async def test_ablesci_checkin_resets_at_beijing_midnight(self):
         await self.open_app()
@@ -329,17 +612,23 @@ class PersonalTests(unittest.IsolatedAsyncioTestCase):
         with patch("labbrief.notifications.delivery.refresh", new_callable=AsyncMock) as refresh:
             await delivery.resume_demo(late)
             refresh.assert_not_called()
-        self.assertIsNone((await self.api.get("/api/dashboard")).json()["today"])
-        paper = {"title": "SiC thermal conductivity", "type": "paper", "source": "PRL"}
-        with patch("labbrief.recommendations.editor.read_source", return_value=[paper]), patch("labbrief.store.now", return_value=late):
-            response = await self.api.post("/api/admin/refresh?code=prl")
+        view = (await self.api.get("/api/dashboard")).json()
+        self.assertIsNone(view["today"])
+        view["rules"]["topics"]["paper"]["any"] = ["urban mobility"]
+        self.assertEqual((await self.api.post("/api/rules", json=view["rules"])).status_code, 200)
+        paper = {"title": "Urban mobility and bicycle commuting", "type": "paper", "source": "OpenAlex"}
+        with (patch("labbrief.recommendations.editor.read_source", return_value=[paper]) as fetch,
+              patch("labbrief.store.now", return_value=late)):
+            response = await self.api.post("/api/admin/refresh?code=openalex")
         self.assertEqual(response.status_code, 200)
+        fetch.assert_called_once_with("openalex", terms=["urban mobility"])
         view = (await self.api.get("/api/dashboard")).json()
         self.assertEqual(view["today"]["entries"][0]["title"], paper["title"])
         self.assertEqual(view["today"]["mode"], "catchup")
         self.assertFalse(view["groupEditions"] or view["group"])
 
-    async def test_later_scheduled_sync_fills_missing_morning_report(self):
+    async def test_legacy_later_scheduled_sync_fills_missing_morning_report(self):
+        self.legacy_interests()
         late = self.at + dt.timedelta(hours=1)
         paper = {"type": "paper", "title": "Phonon transport in silicon carbide"}
         with (
@@ -351,6 +640,7 @@ class PersonalTests(unittest.IsolatedAsyncioTestCase):
             {call.args[0] for call in fetch.call_args_list},
             {code for code, source in s.SOURCES.items() if source[1] == "paper"},
         )
+        self.assertTrue(all(not call.kwargs for call in fetch.call_args_list))
         with s.db() as c:
             rows = c.execute("SELECT uid,mode FROM editions").fetchall()
             self.assertEqual([tuple(r) for r in rows], [(1, "catchup")])

@@ -9,12 +9,13 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from threading import Event
 from unittest.mock import AsyncMock, MagicMock, call, patch
 from urllib.parse import parse_qs
 
 import mobile_push as push
 from labbrief import config_storage, editions, store as s
-from labbrief.feeds import public_wechat, research_wechat, wxfeeds
+from labbrief.feeds import github_digest, public_wechat, research_wechat, wxfeeds
 from labbrief.notifications import delivery, mobile_digest
 
 KEY = "SCT123OfflineTestOnly"
@@ -68,7 +69,7 @@ class MobilePushTests(unittest.IsolatedAsyncioTestCase):
                     date="2025-04-10", doi=f"10.1234/news{index}",
                     excerpt="We performed measurements. We found an increase of 12% at 300 K." if index != 3 else "",
                     evidence="论文摘要" if index != 3 else "仅题录",
-                ), 0, "npj")
+                ), 0, "openalex")
                 ids.append(doc)
             items = s.visible(c, 1)
             entries = [dict(items[i], summary="Private review", reason="Private project", journal="Hidden",
@@ -106,10 +107,84 @@ class MobilePushTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(push.configure("", True, "deepseek", False)["wechatPosts"])
         self.assertFalse(push.public_config()["wechatSubscriptions"])
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows DPAPI")
+    def test_post_guides_have_separate_consent(self):
+        for enabled, mode, posts, guides in [(False, "deepseek", True, True), (True, "links", True, True),
+                                              (True, "deepseek", False, True), (True, "deepseek", True, 1)]:
+            with self.assertRaises(ValueError):
+                push.configure(KEY, enabled, mode, posts, False, guides)
+        self.assertFalse(push.configure(KEY, True, "deepseek", True)["wechatGuides"])
+        self.assertTrue(push.configure("", True, "deepseek", True, False, True)["wechatGuides"])
+        self.assertFalse(push.configure("", True, "deepseek", True)["wechatGuides"])
+
+    @patch("mobile_push._deepseek_notes", return_value={})
+    @patch("labbrief.notifications.post_review.review")
+    @patch("labbrief.feeds.post_content.selected")
+    def test_post_guides_cached_without_excerpts_and_rechecked(self, fetch, review, papers):
+        push.configure(KEY, True, "deepseek", True, False, True)
+        self.issue_with_posts()
+        note = dict(summary="推文比较两种材料的导热变化。", relevance="可按样品厚度分组核对导热变化。",
+                    results="相同厚度时，样品的热导率提高了 18%。")
+        fetch.side_effect = lambda posts: {p["link"]: "不应存储此段文字。" * 12 for p in posts}
+        review.side_effect = lambda posts, words: {p["link"]: note for p in posts}
+        push._prepare_post_guides(self.day, push._preferences(), manual=False)
+        push._send(daily=True, auto_date=self.day)
+        self.assertEqual(self.form()[1].count(note["summary"]), 2)
+        self.assertEqual(self.form()[1].count(note["results"]), 2)
+        fetch.assert_called_once()
+        review.assert_called_once()
+        with s.db() as c:
+            rows = list(map(tuple, c.execute("SELECT * FROM post_guides")))
+            self.assertEqual(len(rows), 2)
+            self.assertNotIn("不应存储此段文字", str(rows))
+            posts = push.mobile_evidence.public_posts(c, self.day, KEY)
+            self.assertNotIn("guide", push.post_guides.attach(c, posts, ["其他领域"], KEY)[0])
+            words = push._post_words(c)
+            c.execute("UPDATE post_guides SET note='bad'")
+            self.assertEqual(push.post_guides.attach(c, posts, words, KEY), posts)
+
+    @patch("mobile_push._deepseek_notes", return_value={})
+    @patch("labbrief.notifications.post_review.review", side_effect=TimeoutError())
+    @patch("labbrief.feeds.post_content.selected")
+    def test_post_guides_budget_survives_model_failure_and_interest_change(self, fetch, review, papers):
+        push.configure(KEY, True, "deepseek", True, False, True)
+        self.issue_with_posts()
+        fetch.side_effect = lambda posts: {p["link"]: "介绍新的传热研究。" * 10 for p in posts}
+        push._prepare_post_guides(self.day, push._preferences(), manual=False)
+        with s.db() as c:
+            rule = s.rules(c, 1)
+            rule["topics"]["paper"]["any"].append("新兴趣")
+            s.save_rules(c, 1, rule)
+        push._send(daily=True, auto_date=self.day)
+        self.assertIn("热传导研究", self.form()[1])
+        self.assertNotIn("AI 导读 · 基于推文节选", self.form()[1])
+        fetch.assert_called_once()
+        review.assert_called_once()
+
+    @patch("mobile_push._deepseek_notes", return_value={})
+    @patch("labbrief.notifications.post_review.review")
+    @patch("labbrief.feeds.post_content.selected")
+    def test_post_guide_revoked_during_fetch(self, fetch, review, papers):
+        push.configure(KEY, True, "deepseek", True, False, True)
+        self.issue_with_posts()
+
+        def cancel(posts):
+            push.configure("", True, "deepseek", True)
+            return {p["link"]: "介绍新的传热研究。" * 10 for p in posts}
+
+        fetch.side_effect = cancel
+        push._send(daily=True, auto_date=self.day)
+        fetch.assert_called_once()
+        review.assert_not_called()
+        self.assertIn("热传导研究", self.form()[1])
+
     def issue_with_posts(self):
         with s.db() as c:
+            # Existing installations may still attach selected built-in feeds.
+            c.execute("DELETE FROM switches WHERE code='topic_search'")
+            c.execute("UPDATE switches SET enabled=1 WHERE code IN ('wxmat','wxmse','npj')")
             rules = s.rules(c, 1)
-            rules["topics"]["paper"].update(clues=True, any=["热传导"])
+            rules["topics"]["paper"].update(clues=True, any=["热传导", "SiC transport"])
             s.save_rules(c, 1, rules)
             s.put(c, dict(PAPER, date=self.day, excerpt="Heat flux was measured.", evidence="论文摘要"), 0, "npj")
             for n, code in enumerate(("wxmat", "wxmse", "wx:personal"), 1):
@@ -130,12 +205,22 @@ class MobilePushTests(unittest.IsolatedAsyncioTestCase):
             s.save_rules(c, 1, prefs)
             self.assertEqual(push.mobile_evidence.public_posts(c, self.day, KEY), [])
 
+    def test_public_posts_suppress_a_recent_negative_vote_without_revoking_the_entire_feed(self):
+        self.issue_with_posts()
+        with s.db() as c:
+            c.execute("INSERT INTO wx_post_votes VALUES(2,-1,?)", (s.stamp(),))
+            posts = push.mobile_evidence.public_posts(c, self.day, KEY)
+            self.assertEqual([x["title"] for x in posts], ["热传导研究 2"])
+            c.execute("DROP TABLE wx_post_votes")
+            self.assertEqual(len(push.mobile_evidence.public_posts(c, self.day, KEY)), 2)
+
     def subscribed_issue(self):
         with s.db() as c:
             rules = s.rules(c, 1)
             rules["topics"]["paper"].update(clues=True, any=["界面热导", "SiC"], limit=1)
             s.save_rules(c, 1, rules)
-            s.put(c, dict(PAPER, date=self.day, excerpt="Public abstract", evidence="论文摘要"), 0, "npj")
+            s.put(c, dict(PAPER, date=self.day, excerpt="Thermal boundary conductance of SiC.",
+                          evidence="论文摘要"), 0, "openalex")
         for n, feed in enumerate(research_wechat.NAMES, 1):
             row = dict(type="clue", topic="paper", date=self.day, title=f"SiC 界面热导 {n}",
                        excerpt="不会外发的摘录", url=f"https://mp.weixin.qq.com/s/{n:022d}?scene=3")
@@ -352,11 +437,33 @@ class MobilePushTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(body.count("https://doi.org/"), len(ids))
 
     @patch("mobile_push._preferences", return_value=(KEY, True, "deepseek"))
-    def test_deepseek_sends_only_public_material_and_category_descriptions_once(self, prefs):
-        self.issue()
+    def test_topic_search_guide_omits_private_keywords_and_legacy_materials_advice(self, prefs):
         with s.db() as c:
             rules = s.rules(c, 1)
-            rules["topics"]["paper"]["any"] = ["Si-on-SiC", "GPUMD", "TCAD", "PRIVATE_TERM"]
+            rules["topics"]["paper"]["any"] = ["urban mobility", "PRIVATE_TERM"]
+            s.save_rules(c, 1, rules)
+            doc = s.put(c, dict(PAPER, title="Urban mobility and bicycle commuting", date=self.day,
+                                source="OpenAlex"), 0, "openalex")
+            editions.record(c, 1, "daily", self.at, [s.visible(c, 1)[doc]], "scheduled")
+            push.queue_daily(c, self.day)
+        with patch.object(push.mobile_review, "_deepseek", return_value="{}") as model:
+            push.auto_daily(self.day)
+            push.auto_daily(self.day)
+            model.assert_called_once()
+        prompt, content = model.call_args.args
+        self.assertIn("bicycle commuting", content)
+        for text in (KEY, "PRIVATE_TERM", "Si/4H-SiC", "GPUMD", "TCAD", "界面热导"):
+            self.assertNotIn(text, prompt + content)
+        self.conn.request.assert_called_once()
+        self.assertIn("bicycle commuting", self.form()[1])
+
+    @patch("mobile_push._preferences", return_value=(KEY, True, "deepseek"))
+    def test_legacy_deepseek_sends_only_public_material_and_category_descriptions_once(self, prefs):
+        self.issue()
+        with s.db() as c:
+            c.execute("DELETE FROM switches WHERE code='topic_search'")
+            rules = s.rules(c, 1)
+            rules["topics"]["paper"]["any"] = ["Si-on-SiC", "GPUMD", "TCAD", "PRIVATE_TERM", "界面热导"]
             s.save_rules(c, 1, rules)
         row = dict(heading="界面热导测试", method="进行测量。",
                    abstract_zh="进行了测量，在 300 K 下提高 12%。",
@@ -384,6 +491,63 @@ class MobilePushTests(unittest.IsolatedAsyncioTestCase):
         for label in ("摘要译文", "主要研究", "创新点", "参考价值"):
             self.assertEqual(body.count(label), 4)
         self.assertIn("仅题录", body)
+
+    def test_library_prefers_complete_matching_daily_and_ignores_changed_metadata(self):
+        doc, = self.issue(1)
+        with s.db() as c:
+            docs = s.visible(c, 1)
+            papers = push._library_papers(c, docs.values())
+            note = {"heading": "热导测量", "abstract_zh": "我们进行了测量。"}
+            push.daily_guides.save(c, "2026-01-02", papers, {doc: note})
+            push.daily_guides.save(c, "2026-01-03", papers, {doc: {"heading": "简短译题"}})
+            push.library_guides(c, docs)
+            self.assertEqual(docs[doc]["libraryGuide"]["abstract_zh"], note["abstract_zh"])
+            self.assertNotIn("canTranslateLibrary", docs[doc])
+            c.execute("UPDATE evidence SET payload=json_set(payload,'$.excerpt','New abstract')")
+            changed = s.visible(c, 1)
+            push.library_guides(c, changed)
+            self.assertNotIn("libraryGuide", changed[doc])
+            self.assertTrue(changed[doc]["canTranslateLibrary"])
+
+    def test_library_rechecks_changes_and_excludes_private_and_dismissed(self):
+        first, second, third, fourth, fifth = self.issue(5)
+        with s.db() as c:
+            c.execute("UPDATE evidence SET owner=1 WHERE doc=?", (third,))
+            c.execute("INSERT INTO evidence SELECT doc,1,'ris',payload,created FROM evidence WHERE doc=?", (fourth,))
+            s.mark_reading(c, 1, fifth, "dismiss")
+        def changed(papers, **kwargs):
+            self.assertEqual([p["id"] for p in papers], [first, second])
+            with self.assertRaises(ValueError):
+                push.translate_library([first])
+            with s.db() as c:
+                s.mark_reading(c, 1, first, "dismiss")
+            return {"papers": {i: {"heading": "有效译题"} for i in (first, second, third)}}
+        with patch.object(push.mobile_review, "review", side_effect=changed) as model:
+            for doc in (third, fourth, fifth):
+                with self.assertRaises(ValueError):
+                    push.translate_library([first, doc])
+            model.assert_not_called()
+            result = push.translate_library([first, second])
+            self.assertEqual(set(result["guides"]), {second})
+            self.assertEqual(result["remaining"], [second])
+        with s.db() as c:
+            self.assertEqual([r[0] for r in c.execute("SELECT doc FROM library_guides")], [second])
+        self.https.assert_not_called()
+
+    @patch("mobile_push._preferences", return_value=(KEY, True, "deepseek"))
+    def test_library_reused_in_daily_without_rebilling(self, prefs):
+        first, second = self.issue(2)
+        response = {"papers": {doc: {"heading": "热导测量", "abstract_zh": "实验测量。"}
+                                for doc in (first, second)}}
+        with patch.object(push.mobile_review, "review", return_value=response) as model:
+            push.translate_library([first, second])
+            self.https.assert_not_called()
+            with s.db() as c:
+                self.assertEqual(push.desktop_edition(c, 1, self.day, "daily")["entries"][0]["guide"]["heading"],
+                                 "热导测量")
+            push.auto_daily(self.day)
+            model.assert_called_once()
+            self.assertIn("实验测量。", self.form()[1])
 
     @patch("mobile_push._preferences", return_value=(KEY, True, "deepseek"))
     def test_desktop_keeps_a_reading_copy_after_delivery_and_read(self, prefs):
@@ -479,6 +643,20 @@ class MobilePushTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("private error", body)
         self.assertEqual(body.count("https://doi.org/"), 5)
 
+    def test_harness_failure_logs_only_the_stage_timing_and_http_status(self):
+        import subprocess
+        from labbrief.notifications import mobile_review
+
+        stderr = "LBDS response 124 200\n" + KEY + "\nLBDS request 50 0 " + KEY
+        for exc in (subprocess.TimeoutExpired("node", 120, stderr=stderr.encode()),
+                    subprocess.CalledProcessError(1, "node", stderr=stderr)):
+            with (patch("shutil.which", return_value="node.exe"), patch("subprocess.run", side_effect=exc),
+                  self.assertLogs("uvicorn.error", "WARNING") as logs, self.assertRaises(type(exc))):
+                mobile_review._deepseek("编辑", "摘要")
+            self.assertIn("('response', '124', '200')", str(logs.output))
+            self.assertNotIn(KEY, str(logs.output))
+            self.assertNotIn("request", str(logs.output))
+
     def test_harness_uses_stdin_and_an_isolated_environment(self):
         from labbrief.notifications import mobile_review
         with (patch.dict(os.environ, TEST_TOKEN=KEY, NODE_OPTIONS="unsafe"),
@@ -550,7 +728,7 @@ class MobilePushTests(unittest.IsolatedAsyncioTestCase):
     def test_utf8_budget_keeps_references_and_count_consistent(self, prefs):
         with s.db() as c:
             for i in range(30):
-                s.put(c, dict(PAPER, title=f"{i} " + "研" * 695, doi=f"10.1234/test{i}"), 0, "npj")
+                s.put(c, dict(PAPER, title=f"{i} " + "研" * 695, doi=f"10.1234/test{i}"), 0, "openalex")
             editions.record(c, 1, "daily", self.at, list(s.visible(c, 1).values()), "web")
         push.push_today()
         title, body = self.form()
@@ -576,7 +754,7 @@ class MobilePushTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(push.public_config(), EMPTY)
         self.assertFalse((s.DATA / "mobile_push").exists())
         with s.db() as c:
-            s.put(c, PAPER, 0, "npj")
+            s.put(c, PAPER, 0, "openalex")
         await delivery.tick(self.at, AsyncMock())
         with patch("mobile_push._preferences", return_value=(KEY, True, "links")):
             delivery.catch_up(self.at + dt.timedelta(hours=1))
@@ -592,13 +770,13 @@ class MobilePushTests(unittest.IsolatedAsyncioTestCase):
             push.configure(KEY, True)
         saved = push.configure(KEY, True)
         self.assertEqual(saved, {"configured": True, "enabled": True, "last": None, "format": "links",
-                                 "wechatPosts": False, "wechatSubscriptions": False})
+                                 "wechatPosts": False, "wechatSubscriptions": False, "wechatGuides": False})
         path = config_storage.user_path("mobile_push", 1)
         self.assertEqual(list(path.parent.iterdir()), [path])
         self.assertNotIn(KEY.encode(), path.read_bytes())
         self.assertFalse(push.configure("", False)["enabled"])
         with s.db() as c:
-            s.put(c, PAPER, 0, "npj")
+            s.put(c, PAPER, 0, "openalex")
         delivery.catch_up(self.at + dt.timedelta(hours=1))
         with self.assertRaisesRegex(ValueError, "启用"):
             push.push_today()
@@ -620,15 +798,15 @@ class MobilePushTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, "还没有生成"):
             push.push_today()
         with s.db() as c:
-            s.put(c, dict(PAPER, url="http://localhost/?private=1"), 0, "npj")
+            s.put(c, dict(PAPER, url="http://localhost/?private=1"), 0, "openalex")
             preprint = dict(type="paper", title="Phonons", url="https://arxiv.org/abs/2601.12345")
             s.put(c, preprint, 0, "arxiv")
             s.put(c, dict(type="paper", title="Private search", doi="10.1234/hidden"), 1, "websearch")
             s.put(c, dict(type="paper", title="Internal", url="https://127.0.0.1/read"), 0, "openalex")
             s.put(c, dict(preprint, title="Hidden query", url=preprint["url"] + "?x=1"), 0, "arxiv")
             s.put(c, dict(type="paper", title="Shared", doi="10.1234/manual"), 0, "manual:1")
-            s.put(c, dict(type="paper", title="Link http://localhost", doi="10.1234/bad"), 0, "npj")
-            s.put(c, dict(type="paper", title="Secret", doi=f"10.1234/{KEY}"), 0, "npj")
+            s.put(c, dict(type="paper", title="Link http://localhost", doi="10.1234/bad"), 0, "openalex")
+            s.put(c, dict(type="paper", title="Secret", doi=f"10.1234/{KEY}"), 0, "openalex")
             entries = [
                 dict(item, summary="Private", headline="AI title", reason="Interest", actions=["Star"])
                 for item in s.visible(c, 1).values()
@@ -654,8 +832,8 @@ class MobilePushTests(unittest.IsolatedAsyncioTestCase):
     @patch("mobile_push._preferences", return_value=(KEY, True, "links"))
     def test_dismissed_after_morning_issue_is_omitted_from_new_push(self, _settings):
         with s.db() as c:
-            doc = s.put(c, PAPER, 0, "npj")
-            other = s.put(c, dict(type="paper", title="Phonons", doi="10.1234/phonons"), 0, "npj")
+            doc = s.put(c, PAPER, 0, "openalex")
+            other = s.put(c, dict(type="paper", title="Phonons", doi="10.1234/phonons"), 0, "openalex")
             editions.record(c, 1, "daily", self.at, list(s.visible(c, 1).values()), "web")
             s.mark_reading(c, 1, doc, "dismiss")
             s.mark_reading(c, 1, other, "dismiss")
@@ -670,7 +848,7 @@ class MobilePushTests(unittest.IsolatedAsyncioTestCase):
     def test_large_digest_keeps_whole_references_in_one_message(self, _settings):
         with s.db() as c:
             for i in range(30):
-                s.put(c, dict(PAPER, title=f"{i} " + "研" * 690, doi=f"10.1234/paper{i}"), 0, "npj")
+                s.put(c, dict(PAPER, title=f"{i} " + "研" * 690, doi=f"10.1234/paper{i}"), 0, "openalex")
             editions.record(c, 1, "daily", self.at, list(s.visible(c, 1).values()), "web")
         push.push_today()
         body = self.form()[1]
@@ -750,7 +928,7 @@ class MobilePushTests(unittest.IsolatedAsyncioTestCase):
     @patch("mobile_push._preferences", return_value=(KEY, True, "deepseek"))
     async def test_interrupted_review_recovers_on_restart_without_rebilling(self, prefs):
         with s.db() as c:
-            s.put(c, PAPER, 0, "npj")
+            s.put(c, PAPER, 0, "openalex")
         with patch.object(push.mobile_review, "review", side_effect=RuntimeError("interrupted")) as model:
             await delivery.tick(self.at, AsyncMock())
             self.conn.request.assert_not_called()
@@ -824,6 +1002,323 @@ class MobilePushTests(unittest.IsolatedAsyncioTestCase):
         push.auto_daily(self.day)
         self.conn.request.assert_not_called()
 
+    @patch("mobile_push._preferences", return_value=(KEY, True, "deepseek"))
+    def test_new_filter_before_model_and_during_connection_keeps_original_archive(self, prefs):
+        self.issue(3)
+
+        def change_rule(skip):
+            with s.db() as c:
+                rules = s.rules(c, 1)
+                rules["topics"]["paper"]["exclude"] = skip
+                s.save_rules(c, 1, rules)
+
+        change_rule(["[test] 3"])
+        self.conn.connect.side_effect = lambda: change_rule(["[test] 3", "[test] 2"])
+        with patch.object(push.mobile_review, "_deepseek", return_value="{}") as model:
+            push.auto_daily(self.day)
+        self.assertEqual(len(json.loads(model.call_args.args[1])), 2)
+        body = self.form()[1]
+        self.assertIn("news1", body)
+        self.assertNotIn("news2", body)
+        self.assertNotIn("news3", body)
+        with s.db() as c:
+            self.assertEqual(len(editions.read(c, 1, self.day, "daily")["entries"]), 3)
+
+    @patch("mobile_push._preferences", return_value=(KEY, True, "links"))
+    def test_paused_public_feed_and_updated_required_words_stop_automatic_send(self, prefs):
+        self.issue(1)
+        with s.db() as c:
+            rules = s.rules(c, 1)
+            rules["topics"]["paper"]["must"] = ["quantum optics"]
+            s.save_rules(c, 1, rules)
+            with self.assertRaises(ValueError):
+                push._papers(c, self.day, KEY, automatic=True)
+            rules["topics"]["paper"].update(must=[], any=["界面热导"])
+            s.save_rules(c, 1, rules)
+            self.assertEqual(len(push._papers(c, self.day, KEY, automatic=True)), 1)
+
+        def unsubscribe():
+            with s.db() as c:
+                c.execute("UPDATE switches SET enabled=0 WHERE code='openalex'")
+        self.conn.connect.side_effect = unsubscribe
+        push.auto_daily(self.day)
+        self.conn.request.assert_not_called()
+        with s.db() as c:
+            self.assertIsNone(c.execute("SELECT 1 FROM mobile_push_history").fetchone())
+
+    def github_update(self):
+        event = dict(repo="owner/project", url="https://github.com/owner/project/releases/tag/v1",
+                     kind="release", title="v1", date=self.day, detail="Feature updates")
+        with s.db() as c:
+            github_digest.configure(c, weekly=False, repos=[event["repo"]], mobile=True)
+            c.execute("INSERT INTO github_cache VALUES(?,?,?,?,'')",
+                      (event["repo"], s.stamp(), s.stamp(), s.pack([event])))
+
+    @patch("mobile_push._preferences", return_value=(KEY, True, "deepseek"))
+    async def test_github_without_papers_waits_until_due_and_allows_late_desktop_edition(self, prefs):
+        self.github_update()
+        before = self.at - dt.timedelta(minutes=1)
+        with patch.object(push.mobile_review, "_deepseek") as model:
+            await delivery.tick(before)
+            delivery.catch_up(before)
+            self.https.assert_not_called()
+            await delivery.tick(self.at)
+            await delivery.tick(self.at)
+            model.assert_not_called()
+        title, body = self.form()
+        self.assertIn("GitHub 1 项", title)
+        self.assertIn("owner/project", body)
+        self.assertNotIn("论文", body)
+        with s.db() as c:
+            self.assertFalse(editions.recorded(c, 1, self.day, "daily"))
+            self.assertEqual(c.execute("SELECT count(*) FROM github_sent").fetchone()[0], 1)
+            s.put(c, PAPER, 0, "openalex")
+        delivery.catch_up(self.at + dt.timedelta(minutes=15))
+        with s.db() as c:
+            self.assertTrue(editions.recorded(c, 1, self.day, "daily"))
+        self.conn.request.assert_called_once()
+
+    @patch("mobile_push._preferences", return_value=(KEY, True, "deepseek"))
+    def test_github_appended_only_once_after_model_and_under_same_claim(self, prefs):
+        self.github_update()
+        self.issue(2)
+        with patch.object(push.mobile_review, "_deepseek", return_value="{}") as model:
+            push.auto_daily(self.day)
+            push.auto_daily(self.day)
+        self.assertNotIn("owner/project", str(model.call_args))
+        self.conn.request.assert_called_once()
+        title, body = self.form()
+        self.assertIn("GitHub 1 项", title)
+        self.assertEqual(body.count("https://github.com"), 1)
+        self.assertEqual(body.count("https://doi.org"), 2)
+        self.assertIn("GitHub 1 项", push.public_config()["dailyStatus"]["message"])
+
+    def github_weekly(self):
+        self.at = s.now.return_value = dt.datetime(2027, 1, 4, 8, tzinfo=s.CN)  # Monday
+        self.day = self.at.date().isoformat()
+        model = patch.object(push.mobile_review, "_deepseek", side_effect=AssertionError("offline"))
+        self.addCleanup(model.stop)
+        self.addCleanup(model.start().assert_not_called)
+        weekly = [dict(repo=f"team/project{n}", url=f"https://github.com/team/project{n}",
+                       kind="weekly", title="本周新增 500 星", date=self.day, detail="Open source tools",
+                       language="Python", intro=f"项目{n}可将会议记录整理成行动清单。", audience="需要跟踪进度的团队")
+                  for n in range(10)]
+        with s.db() as c:
+            github_digest.configure(c, weekly=True, repos=[], mobile=True, introductions=True)
+            c.execute("INSERT INTO github_cache VALUES('weekly',?,?,?,'')",
+                      (s.stamp(), s.stamp(), s.pack(weekly)))
+        return self.at.replace(minute=10)
+
+    @patch("mobile_push._preferences", return_value=(KEY, True, "links"))
+    def test_weekly_top_ten_separate_from_five_papers_and_two_posts(self, prefs):
+        due = self.github_weekly()
+        self.issue(5)
+        posts = [dict(title="研究进展", source="公众号", date=self.day, link=f"https://mp.weixin.qq.com/s/{n}")
+                 for n in range(2)]
+        with (patch.object(push, "_posts_enabled", return_value=True),
+              patch.object(push.mobile_evidence, "public_posts", return_value=posts)):
+            push.auto_daily(self.day)
+            push.auto_daily(self.day)
+        self.conn.request.assert_called_once()
+        title, body = self.form()
+        self.assertLessEqual(len(title), 32)
+        self.assertNotIn("GitHub", title)
+        self.assertNotIn("github.com", body)
+        self.assertEqual(body.count("https://doi.org"), 5)
+        self.assertEqual(body.count("https://mp.weixin.qq.com/"), 2)
+        s.now.return_value = due
+        push.auto_weekly(due)
+        self.assertEqual(self.conn.request.call_count, 2)
+        title, body = self.form()
+        self.assertIn("GitHub", title)
+        self.assertLessEqual(len(title), 32)
+        self.assertLessEqual(len(body.encode()), mobile_digest.MAX_BYTES)
+        self.assertNotIn("doi.org", body)
+        self.assertNotIn("mp.weixin.qq.com", body)
+        self.assertEqual(body.count("https://github.com/team/"), 10)
+        for n in range(10):
+            self.assertIn(f"项目{n}可将会议记录整理成行动清单", body)
+        with s.db() as c:
+            self.assertEqual(github_digest.snapshot(c)["weeklyStatus"]["state"], "accepted")
+            self.assertEqual(c.execute("SELECT count(*) FROM mobile_push_history WHERE daily=1").fetchone()[0], 1)
+
+    @patch("mobile_push._preferences", return_value=(KEY, True, "links"))
+    async def test_weekly_schedule_without_papers_and_no_replay_after_restart(self, prefs):
+        due = self.github_weekly()
+        with s.db() as c:
+            rules = s.rules(c, 1)
+            rules["daily"] = rules["topics"]["paper"]["enabled"] = False
+            s.save_rules(c, 1, rules)
+        s.now.return_value = due - dt.timedelta(minutes=1)
+        await delivery.tick(s.now())
+        self.https.assert_not_called()
+        s.now.return_value = due
+        await delivery.tick(due)
+        self.conn.request.assert_called_once()
+        s.init()
+        await delivery.tick(due)
+        s.now.return_value = due + dt.timedelta(days=1)
+        push.auto_weekly(s.now())
+        self.conn.request.assert_called_once()
+        with s.db() as c:
+            self.assertIsNone(c.execute("SELECT 1 FROM mobile_push_history WHERE daily=1").fetchone())
+            self.assertIsNone(c.execute("SELECT 1 FROM mobile_outbox").fetchone())
+
+    @patch("mobile_push._preferences", return_value=(KEY, True, "links"))
+    def test_weekly_recognizes_legacy_morning_claim(self, prefs):
+        due = self.github_weekly()
+        with s.db() as c:
+            c.execute("INSERT INTO github_sent VALUES(?,?,?,?)",
+                      ("https://github.com/team/old", "team/old", "weekly", self.day))
+        s.now.return_value = due
+        push.auto_weekly(due)
+        self.conn.request.assert_not_called()
+
+    @patch("mobile_push._preferences", return_value=(KEY, True, "links"))
+    def test_weekly_requires_enabled_wechat_even_with_cached_projects(self, prefs):
+        due = self.github_weekly()
+        s.now.return_value = due
+        prefs.return_value = (KEY, False, "links")
+        push.auto_weekly(due)
+        self.https.assert_not_called()
+
+    @patch("mobile_push._preferences", return_value=(KEY, True, "links"))
+    def test_weekly_rechecks_opt_in_after_connect(self, prefs):
+        due = self.github_weekly()
+        s.now.return_value = due
+
+        def disable():
+            with s.db() as c:
+                github_digest.configure(c, weekly=True, repos=[], mobile=False)
+
+        self.conn.connect.side_effect = disable
+        push.auto_weekly(due)
+        self.conn.connect.assert_called_once()
+        self.conn.request.assert_not_called()
+        with s.db() as c:
+            self.assertIsNone(c.execute("SELECT 1 FROM github_sent WHERE kind='weekly'").fetchone())
+
+    @patch("mobile_push._preferences", return_value=(KEY, True, "links"))
+    def test_weekly_timeout_never_replays_or_exposes_key(self, prefs):
+        due = self.github_weekly()
+        s.now.return_value = due
+        self.conn.getresponse.side_effect = TimeoutError(KEY)
+        push.auto_weekly(due)
+        s.now.return_value = due + dt.timedelta(days=1)
+        push.auto_weekly(s.now())
+        self.conn.request.assert_called_once()
+        with s.db() as c:
+            status = github_digest.snapshot(c)["weeklyStatus"]
+            self.assertEqual(status["state"], "uncertain")
+            self.assertNotIn(KEY, str(status))
+
+    @patch("mobile_push._preferences", return_value=(KEY, True, "links"))
+    def test_weekly_retries_only_offline_before_sending(self, prefs):
+        due = self.github_weekly()
+        s.now.return_value = due
+        self.conn.connect.side_effect = [TimeoutError(), TimeoutError(), TimeoutError(), None]
+        with patch("mobile_push.sleep"):
+            push.auto_weekly(due)
+        with s.db() as c:
+            self.assertEqual(github_digest.snapshot(c)["weeklyStatus"]["state"], "pending")
+            self.assertFalse(c.execute("SELECT * FROM github_sent").fetchone())
+        s.now.return_value = due + dt.timedelta(minutes=14)
+        push.auto_weekly(s.now())
+        self.conn.request.assert_not_called()
+        s.now.return_value = due + dt.timedelta(minutes=15)
+        push.auto_weekly(s.now())
+        self.conn.request.assert_called_once()
+        with s.db() as c:
+            self.assertEqual(github_digest.snapshot(c)["weeklyStatus"]["state"], "accepted")
+
+    @patch("mobile_push._preferences", return_value=(KEY, True, "links"))
+    def test_weekly_skips_stale_cache_but_catches_up_this_week(self, prefs):
+        due = self.github_weekly()
+        s.now.return_value = due
+        with s.db() as c:
+            c.execute("UPDATE github_cache SET synced=? WHERE source='weekly'",
+                      ((due - dt.timedelta(days=1)).isoformat(),))
+        push.auto_weekly(due)
+        self.conn.request.assert_not_called()
+        s.now.return_value = due + dt.timedelta(days=1)
+        with s.db() as c:
+            c.execute("UPDATE github_cache SET synced=? WHERE source='weekly'", (s.stamp(),))
+        push.auto_weekly(s.now())
+        self.conn.request.assert_called_once()
+
+    @patch("mobile_push._preferences", return_value=(KEY, True, "links"))
+    def test_papers_wechat_and_github_share_complete_notification_title(self, prefs):
+        self.github_update()
+        self.issue_with_posts()
+        with patch.object(push, "_posts_enabled", return_value=True):
+            push.auto_daily(self.day)
+        title, body = self.form()
+        self.assertLessEqual(len(title), 32)
+        self.assertIn("GitHub 1 项", title)
+        self.assertIn("推文 2 篇", title)
+        self.assertIn("SiC transport", body)
+        self.assertIn("owner/project", body)
+        self.assertEqual(body.count("https://mp.weixin.qq.com/"), 2)
+
+    @patch("mobile_push._preferences", return_value=(KEY, True, "links"))
+    async def test_slow_github_after_late_wake_can_fill_an_empty_day_without_replay(self, prefs):
+        ready = Event()
+
+        def finish_late():
+            if ready.wait(5):
+                self.github_update()
+
+        late = self.at + dt.timedelta(hours=3)
+        with patch.object(s, "now", return_value=late), patch.object(github_digest, "refresh", side_effect=finish_late):
+            job = delivery._start_github()
+            future, _ = job
+            with patch.object(delivery.asyncio, "wait", return_value=(set(), {future})):
+                await delivery._wait_github(job)
+            delivery.catch_up(late)
+            self.https.assert_not_called()
+            ready.set()
+            await future
+            delivery.catch_up(late)
+        self.conn.request.assert_called_once()
+        self.assertIn("GitHub", self.form()[1])
+
+    @patch("mobile_push._preferences", return_value=(KEY, True, "links"))
+    async def test_prior_daily_acceptance_survives_restart_and_github_activation(self, prefs):
+        with s.db() as c:
+            c.execute("INSERT INTO mobile_push_history(date,daily,state) VALUES(?,1,'accepted')", (self.day,))
+        self.github_update()
+        s.init()
+        await delivery.tick(self.at)
+        delivery.catch_up(self.at + dt.timedelta(hours=1))
+        self.https.assert_not_called()
+        with s.db() as c:
+            self.assertEqual(c.execute("SELECT count(*) FROM github_sent").fetchone()[0], 0)
+            self.assertEqual(c.execute("SELECT count(*) FROM mobile_push_history").fetchone()[0], 1)
+            self.assertEqual(c.execute("SELECT count(*) FROM mobile_outbox").fetchone()[0], 0)
+
+    @patch("mobile_push._preferences", return_value=(KEY, True, "links"))
+    def test_optional_github_failure_rolls_back_supplement_only(self, prefs):
+        self.github_update()
+        self.issue(1)
+
+        def fail(c, day, body):
+            c.execute("INSERT INTO github_sent VALUES('bad','bad','weekly',?)", (day,))
+            raise ValueError("corrupt cache")
+        with patch.object(github_digest, "append_mobile", side_effect=fail):
+            push.auto_daily(self.day)
+        self.assertIn("news1", self.form()[1])
+        with s.db() as c:
+            self.assertEqual(c.execute("SELECT count(*) FROM github_sent").fetchone()[0], 0)
+
+    @patch("mobile_push._preferences", return_value=(KEY, True, "links"))
+    def test_manual_action_never_claims_github_updates(self, prefs):
+        self.github_update()
+        self.issue(1)
+        push.push_today()
+        self.assertNotIn("GitHub", self.form()[1])
+        with s.db() as c:
+            self.assertTrue(github_digest.has_mobile(c, self.day))
+
     @patch("mobile_push._preferences", return_value=(KEY, True, "links"))
     def test_failed_config_update_preserves_authorized_queue(self, prefs):
         self.issue(1)
@@ -837,11 +1332,11 @@ class MobilePushTests(unittest.IsolatedAsyncioTestCase):
     def test_metadata_only_refresh_preserves_verified_abstract_for_identical_public_source(self):
         with s.db() as c:
             doc = s.put(c, dict(PAPER, excerpt="Public abstract", evidence="论文摘要",
-                                abstract_source="OpenAlex"), 0, "npj")
-            s.put(c, dict(PAPER, excerpt="Description", evidence="订阅描述"), 0, "npj")
+                                abstract_source="OpenAlex"), 0, "openalex")
+            s.put(c, dict(PAPER, excerpt="Description", evidence="订阅描述"), 0, "openalex")
             paper = s.visible(c, 1)[doc]
             self.assertEqual((paper["excerpt"], paper["abstract_source"]), ("Public abstract", "OpenAlex"))
-            s.put(c, dict(PAPER, title="Corrected title"), 0, "npj")
+            s.put(c, dict(PAPER, title="Corrected title"), 0, "openalex")
             self.assertNotEqual(s.visible(c, 1)[doc]["excerpt"], "Public abstract")
 
     @patch("mobile_push._preferences", return_value=(KEY, True, "links"))
@@ -910,7 +1405,7 @@ class MobilePushTests(unittest.IsolatedAsyncioTestCase):
     @patch("mobile_push._preferences", return_value=(KEY, True, "digest"))
     async def test_late_refresh_keeps_local_digest_when_enrichment_fails(self, _settings):
         with s.db() as c:
-            s.put(c, PAPER, 0, "npj")
+            s.put(c, PAPER, 0, "openalex")
         late = self.at + dt.timedelta(minutes=4)
         with (patch("labbrief.store.now", return_value=late),
               patch.object(delivery.editor, "refresh", return_value=True),
@@ -921,12 +1416,14 @@ class MobilePushTests(unittest.IsolatedAsyncioTestCase):
         self.conn.request.assert_called_once()
         self.assertIn("仅题录", self.form()[1])
 
-    async def test_wakeup_retries_only_failed_active_paper_sources_once(self):
+    async def test_legacy_wakeup_retries_only_failed_active_paper_sources_once(self):
         stamp = self.day + "T07:32:00+08:00"
         with s.db() as c:
+            c.execute("DELETE FROM switches WHERE code='topic_search'")
             for code in s.SOURCES:
                 error = "HTTP 503" if code in ("npj", "prl") else None
                 c.execute("INSERT INTO health VALUES(?,?,?,?,?)", (code, stamp, None, 0, error))
+            c.execute("UPDATE switches SET enabled=1 WHERE code='npj'")
             c.execute("UPDATE switches SET enabled=0 WHERE code='prl'")
         at = self.at - dt.timedelta(minutes=6)
         with (patch("labbrief.store.now", return_value=at),
@@ -936,10 +1433,69 @@ class MobilePushTests(unittest.IsolatedAsyncioTestCase):
         fetch.assert_called_once_with("npj")
         self.https.assert_not_called()
 
+    def test_relative_collection_and_retry_slots_include_both_midnight_boundaries(self):
+        def at(hour, minute, days=0):
+            return self.at.replace(hour=hour, minute=minute) + dt.timedelta(days=days)
+
+        for due, time in ((at(7, 0), "07:00"), (at(12, 54), "12:54"),
+                          (at(0, 0), "00:00"), (at(0, 23), "00:23"), (at(23, 59), "23:59")):
+            first = due - dt.timedelta(minutes=30)
+            retry = due - dt.timedelta(minutes=10)
+            late = due + dt.timedelta(hours=1)
+            with self.subTest(time=time):
+                for current in (first, retry, due):
+                    slots = delivery._collection_window(current, time)
+                    self.assertEqual(slots, (due, first, retry, first))
+                self.assertEqual(delivery._collection_window(late, time)[3], late)
+        self.assertIsNone(delivery._collection_window(at(6, 29), "07:00")[3])
+
+    @patch("mobile_push._preferences", return_value=(KEY, True, "links"))
+    async def test_early_wake_refreshes_before_issue_and_cannot_send_ahead(self, prefs):
+        due = self.at.replace(hour=7)
+        wake = due - dt.timedelta(minutes=14)
+        with s.db() as c:
+            rules = s.rules(c, 1)
+            rules.update(time="07:00")
+            rules["topics"]["paper"]["any"] = ["SiC"]
+            s.save_rules(c, 1, rules)
+            c.execute("UPDATE switches SET enabled=0 WHERE code='arxiv'")
+        with (patch("labbrief.store.now", return_value=wake),
+              patch.object(delivery.editor, "read_source", return_value=[dict(PAPER, date=self.day)]) as fetch,
+              patch.object(github_digest, "refresh", side_effect=TimeoutError) as github,
+              patch.object(delivery.editor, "enrich")):
+            await delivery.resume_demo(wake)
+            fetch.assert_called_once()
+            github.assert_called_once()
+            self.https.assert_not_called()
+        with patch("labbrief.store.now", return_value=due):
+            await delivery.tick(due)
+            self.assertIn("SiC transport", self.form()[1])
+            await delivery.tick(due)
+            self.conn.request.assert_called_once()
+
+    def test_retry_uses_previous_evenings_failures_once_for_midnight_digest(self):
+        due = self.at.replace(hour=0, minute=5)
+        attempted = (due - dt.timedelta(minutes=28)).isoformat()
+        retry = due - dt.timedelta(minutes=10)
+        with s.db() as c:
+            rules = s.rules(c, 1)
+            rules.update(time="00:05")
+            rules["topics"]["paper"]["any"] = ["SiC"]
+            s.save_rules(c, 1, rules)
+            c.execute("INSERT INTO health VALUES('openalex',?,NULL,0,'HTTP 503')", (attempted,))
+        with (patch("labbrief.store.now", return_value=retry),
+              patch.object(delivery.editor, "read_source", side_effect=TimeoutError) as fetch):
+            delivery.retry_morning_sources(retry - dt.timedelta(minutes=1))
+            fetch.assert_not_called()
+            delivery.retry_morning_sources(retry)
+            delivery.retry_morning_sources(due - dt.timedelta(minutes=2))
+            delivery.retry_morning_sources(due)
+            fetch.assert_called_once()
+
     @patch("mobile_push._preferences", return_value=(KEY, True, "links"))
     async def test_scheduled_daily_claim_commits_before_network_and_survives_restart(self, _settings):
         with s.db() as c:
-            s.put(c, PAPER, 0, "npj")
+            s.put(c, PAPER, 0, "openalex")
         push.test()
         self.conn.request.reset_mock()
         checked = []
@@ -969,7 +1525,7 @@ class MobilePushTests(unittest.IsolatedAsyncioTestCase):
     @patch("mobile_push._preferences", return_value=(KEY, True, "links"))
     def test_only_new_today_catchup_can_push(self, _settings):
         with s.db() as c:
-            s.put(c, PAPER, 0, "npj")
+            s.put(c, PAPER, 0, "openalex")
         delivery.catch_up(self.at - dt.timedelta(minutes=1))
         self.https.assert_not_called()
         late = self.at + dt.timedelta(hours=1)

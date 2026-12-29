@@ -219,6 +219,7 @@ class ReadingStates(unittest.IsolatedAsyncioTestCase):
         with s.db() as c:
             prefs = s.rules(c, 1)
             prefs["smart_curate"] = True
+            prefs["topics"]["paper"]["limit"] = 3
             s.save_rules(c, 1, prefs)
             c.execute("INSERT INTO curations(uid,period,fingerprint,picked,created,roaming_notes) "
                       "VALUES(1,?,?,?,?,?)", (s.now().date().isoformat(), "test",

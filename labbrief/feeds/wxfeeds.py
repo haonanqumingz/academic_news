@@ -1,5 +1,6 @@
 """Per-member Wechat-Scholar feeds. Only known channel identifiers reach the network."""
 
+import base64
 import datetime as dt
 import json
 import re
@@ -10,7 +11,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from labbrief import store as s
-from labbrief.feeds import ai4mat, sources, wechrss
+from labbrief.feeds import ai4mat, sources, wechrss, weread_web
 
 ID = re.compile(r"(?:gh_[0-9a-f]{12}|wxid_[0-9]{13})\.xml")
 POST_DAYS = 7
@@ -60,6 +61,19 @@ def article_link(raw):
         if len(values) != 1 or not re.fullmatch(pattern, values[0]):
             return ""
     return link
+
+
+def weread_link(book_id, raw):
+    """WeChat long links encode the decimal WeRead account number in __biz."""
+    if not isinstance(book_id, str) or not weread_web.BOOK.fullmatch(book_id):
+        return ""
+    link = article_link(raw)
+    if not link.startswith("https://mp.weixin.qq.com/s?"):
+        return link
+    number = book_id.removeprefix("MP_WXS_")
+    expected = base64.b64encode(number.encode("ascii")).decode("ascii")
+    biz = parse_qs(urlsplit(link).query)["__biz"][0]
+    return link if biz in (expected, expected.rstrip("=")) else ""
 
 
 def recent_post(date, day):
@@ -113,6 +127,8 @@ def account_ids():
 
 
 def builtins(active):
+    if active.get("topic_search"):
+        return {}
     return {
         url.removeprefix(sources.WX): {"name": name, "active": bool(active.get(code) and active.get(topic))}
         for code, (name, topic, url, kind) in s.SOURCES.items() if kind == "wechat"
@@ -129,14 +145,19 @@ def catalog(update=False):
                 tmp = path.with_suffix(".tmp")
                 tmp.write_bytes(data)
                 tmp.replace(path)
-                return {**result, ai4mat.KEY: ai4mat.NAME}
             except Exception as e:
                 raise ValueError("更新目录失败，已保留原目录，请稍后重试") from e
-    try:
-        return {**parse_catalog(path.read_bytes()), ai4mat.KEY: ai4mat.NAME}
-    except (OSError, ValueError, TypeError):
-        names = {feed: name for feed, (name, _) in _snapshot().items()} if s.PERSONAL else {}
-        return {**names, ai4mat.KEY: ai4mat.NAME}
+    else:
+        try:
+            result = parse_catalog(path.read_bytes())
+        except (OSError, ValueError, TypeError):
+            result = {feed: name for feed, (name, _) in _snapshot().items()} if s.PERSONAL else {}
+    if s.PERSONAL:
+        # A partial directory refresh must not hide channels now offered by choice.
+        for code in BUILTIN:
+            name, _, url, _ = s.SOURCES[code]
+            result.setdefault(url.removeprefix(sources.WX), name)
+    return {**result, ai4mat.KEY: ai4mat.NAME}
 
 
 def subscriptions(c, uid):
@@ -150,6 +171,10 @@ def subscriptions(c, uid):
 
 
 def fetch_feed(feed, uid=None):
+    if s.PERSONAL and uid in (None, 1) and feed.startswith("wr-"):
+        from labbrief.feeds import weread_feed
+
+        return weread_feed.fetch(feed)
     if s.PERSONAL and feed.endswith("-index") and feed != ai4mat.KEY:
         from labbrief.feeds import research_wechat
 
@@ -228,7 +253,7 @@ def sync(feed, uid=None):
     error = None
     try:
         rows = fetch_feed(feed, uid)
-    except wechrss.Unavailable as exc:
+    except (wechrss.Unavailable, weread_web.Unavailable) as exc:
         rows = []
         error = str(exc)
     except Exception:
@@ -241,6 +266,8 @@ def sync(feed, uid=None):
 
 def save_rows(c, feed, uid, rows, error=None):
     result = {"count": len(rows), "error": error}
+    if rows and feed.startswith("chip-"):
+        result["latestDate"] = max(r["date"] for r in rows)
     targets = c.execute(
         """SELECT w.uid,w.topic,w.name FROM wx_subs w JOIN users u ON w.uid=u.id
         JOIN switches t ON w.topic=t.code WHERE w.active AND u.active AND t.enabled AND w.feed=?
@@ -297,14 +324,13 @@ def change(uid, feed, action, topic):
             if feed not in urls:
                 raise ValueError("目录中没有此订阅源，请更新目录")
             return public_wechat.subscribe(urls[feed], expected=names[feed])
-        name = research_wechat.NAMES.get(feed) or catalog().get(feed)
+        name = research_wechat.INDEX_NAMES.get(feed) or catalog().get(feed)
         with s.db() as c:
             if feed in builtins(s.modules(c)):
                 raise ValueError("该公众号已内置，请在信息源中管理")
             if not name or not s.enabled(c, topic):
                 raise ValueError("请从目录选择公众号和已开启的板块")
-            if c.execute("SELECT 1 FROM wx_subs WHERE uid=? AND feed=? AND active", (uid, feed)).fetchone():
-                raise ValueError("已订阅此公众号")
+            public_wechat.check_subscription(c, feed, name)
         # Validate the first batch before saving a new personal subscription.
         try:
             rows = fetch_feed(feed, uid)
@@ -316,8 +342,8 @@ def change(uid, feed, action, topic):
         c.execute("BEGIN IMMEDIATE")
         existing = c.execute("SELECT active FROM wx_subs WHERE feed=? AND uid=?", (feed, uid)).fetchone()
         if action == "follow":
-            if s.PERSONAL and existing and existing[0]:
-                raise ValueError("已订阅此公众号")
+            if s.PERSONAL:
+                public_wechat.check_subscription(c, feed, name)
             name = name or catalog().get(feed)
             if not name or topic not in s.TOPICS or not s.enabled(c, topic):
                 raise ValueError("请从目录选择公众号和已开启的板块")

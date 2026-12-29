@@ -6,14 +6,17 @@
     <meta name="theme-color" content="#f7f4ee" />
     <title>研讯 · 课题组阅读室</title>
     <link rel="stylesheet" href="/assets/style.css" />
+    <link rel="stylesheet" href="/assets/settings.css" />
+    <link rel="stylesheet" href="/assets/discovery.css" />
+    <link rel="stylesheet" href="/assets/reader.css" />
     <link rel="icon" href="/assets/mark.svg" />
-    <script defer src="/assets/app.js"></script>
+    <script type="module" src="/assets/app.js"></script>
   </head>
   <body>
     <div id="root">
       <div class="loading"><span>研讯</span>正在加载…</div>
     </div>
-    <dialog id="modal"></dialog>
+    <dialog id="modal" aria-labelledby="dialogTitle"></dialog>
     <div id="toast" role="status" aria-live="polite"></div>
   </body>
 </html>

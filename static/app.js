@@ -1,4 +1,12 @@
-"use strict";
+import { esc, btn, icon, tag, heading } from "./js/ui.js";
+import { mountReadingTool } from "./js/reading-settings.js";
+import { provenance, relatedPapers, relatedResults, trackingOptions } from "./js/discovery.js";
+import { mountWxFinder, wechatHelp, wxArticleLink, wxFinder, wxMatches, wxProvider } from "./js/wechat-finder.js";
+import { mountWeread } from "./js/weread.js";
+import { mountBackups, backupAction } from "./js/backups.js";
+import { markKeys, readingHint, readingKey, rememberReadingFocus } from "./js/reading-keys.js";
+import { settingsFrame, isSetting, toolsPage, pushPage } from "./js/settings.js";
+
 const $ = (s) => document.querySelector(s),
   $$ = (s) => Array.from(document.querySelectorAll(s)),
   root = $("#root"),
@@ -8,6 +16,7 @@ const titles = { paper: "专业论文", ai: "AI 新闻" },
   routes = {
     home: "我的晨报",
     library: "全部资讯",
+    github: "GitHub 周报",
     wechat: "公众号",
     ablesci: "科研通",
     group: "群内推荐",
@@ -98,54 +107,7 @@ function groupIntoColumns(items) {
   return [...map.values()].filter((g) => g.items.length > 0);
 }
 
-const esc = (x) =>
-  String(x ?? "").replace(
-    /[&<>"']/g,
-    (s) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[s],
-  );
-
-const paths = {
-  ablesci: "M3 5h7l2 2h9v13H3zM8 13l3 3 5-5",
-  wechat: "M3 4h18v13H9l-5 4v-4H3zM7 9h10M7 13h6",
-  home: "M3 18h18M6 21h12M12 3v3M3 7l2 2M21 7l-2 2M2 14h2m16 0h2M7 15a5 5 0 0 1 10 0",
-  library: "M4 4h6v16H4zM14 5l4-1 3 15-4 1zM5 8h4",
-  saved: "M6 3h12v18l-6-4-6 4z",
-  insights: "M3 3v18h18M7 17v-5m5 5V7m5 10V4",
-  want: "M12 6Q8 3 2 5v15q6-2 10 1 4-3 10-1V5q-6-2-10 1v15",
-  read: "M4 12l5 5L20 6",
-  rating: "m12 2 3.1 6.3 7 .99-5.05 4.93 1.19 6.96L12 17.9l-6.24 3.28 1.19-6.96L1.9 9.29l7-.99z",
-  shared:
-    "M4 12a3 3 0 1 0 6 0 3 3 0 1 0-6 0M14 5a3 3 0 1 0 6 0 3 3 0 1 0-6 0M14 19a3 3 0 1 0 6 0 3 3 0 1 0-6 0M10 10l4-3m-4 7 4 3",
-  week: "M4 6h16v15H4zM8 3v5m8-5v5M4 11h16m-12 5h3m3 0h2",
-  prefs: "M3 6h4m4 0h10M3 12h11m4 0h3M3 18h4m4 0h10M7 4h4v4H7zm7 6h4v4h-4zm-7 6h4v4H7z",
-  log: "M21 12a9 9 0 1 1-9-9 9 9 0 0 1 9 9M12 7v5l3 2",
-  group: "M6 21v-2a5 5 0 0 1 10 0v2M7 7a4 4 0 1 0 8 0 4 4 0 1 0-8 0m11-2a3 3 0 0 1 0 6m1 4q3 1 3 5",
-  admin: "M3 3h7v7H3zm11 0h7v7h-7zM3 14h7v7H3zm11 0h7v7h-7z",
-  search: "M3 10a7 7 0 1 0 14 0 7 7 0 1 0-14 0m12 5 6 6",
-  plus: "M12 4v16M4 12h16",
-  arrow: "M4 12h16m-6-6 6 6-6 6",
-  up: "M5 19 19 5M7 5h12v12",
-  menu: "M3 6h18M3 12h18M3 18h18",
-  cross: "M5 5l14 14M5 19 19 5",
-  star: "M9 4q0 8 8 8-8 0-8 8 0-8-8-8 8 0 8-8M19 2v6m-3-3h6",
-  paper: "M5 3h10l4 4v14H5zM14 3v5h5M8 12h8m-8 4h6",
-  ai: "M5 5h14v14H5zM9 9h6v6H9zM9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3",
-  world: "M3 12a9 9 0 1 0 18 0 9 9 0 1 0-18 0M3 12h18M12 3q-8 9 0 18 8-9 0-18",
-  upload: "M12 16V3m-6 6 6-6 6 6M4 15v6h16v-6",
-  down: "M12 3v13m-6-6 6 6 6-6M4 16v5h16v-5",
-  sync: "M21 10A9 9 0 0 0 5 6L3 9m0-6v6h6M3 14a9 9 0 0 0 16 4l2-3m0 6v-6h-6",
-  more: "M5 12h.2m6.7 0h.2m6.7 0h.2",
-};
-
-const icon = (k) =>
-  `<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="${k === "more" ? 3.5 : 1.7}" stroke-linecap="round" stroke-linejoin="round"><path d="${paths[k]}"/></svg>`;
-
-const btn = (action, label, ic = "", cls = "btn") =>
-  `<button type="button" class="${cls}" data-act="${action}" title="${esc(label)}" aria-label="${esc(label)}">${ic ? icon(ic) : ""}<span>${esc(label)}</span></button>`;
-
 const brand = `<div class="brand"><img class="brand-seal" alt="" src="/assets/mark.svg"><div class="brand-text"><strong class="brand-name">研讯</strong><small class="brand-sub">LAB BRIEF</small></div></div>`;
-
-const tag = (t, cls = "") => `<span class="tag ${cls}">${esc(t)}</span>`;
 
 const rubric = (t) => `<span class="rubric topic-${t}">${titles[t]}</span>`;
 
@@ -192,7 +154,7 @@ const empty = (title, more = "") =>
 
 function show(title, html, kicker = "") {
   if ($("#toast")) document.body.append($("#toast"));
-  modal.innerHTML = `<div class="modal-head"><div>${kicker ? `<div class="modal-kicker">${esc(kicker)}</div>` : ""}<h2>${esc(title)}</h2></div>${btn("close", "关闭", "cross", "icon-btn only")}</div><div class="modal-body stack">${html}</div>`;
+  modal.innerHTML = `<div class="modal-head"><div>${kicker ? `<div class="modal-kicker">${esc(kicker)}</div>` : ""}<h2 id="dialogTitle">${esc(title)}</h2></div>${btn("close", "关闭", "cross", "icon-btn only")}</div><div class="modal-body stack">${html}</div>`;
   if (!modal.open) modal.showModal();
   modal.scrollTop = 0;
 }
@@ -278,7 +240,8 @@ async function boot() {
   personalMode = Boolean(personal);
   if (personalMode) {
     document.title = "研讯 · 个人版";
-    Object.assign(routes, { library: "文献库", log: "往期存档", admin: "信息源" });
+    if (sessionStorage.getItem("lab_restored")) view = "backups";
+    Object.assign(routes, { library: "文献库", log: "往期存档", admin: "期刊与来源", prefs: "设置" });
   }
   if (demo) {
     try {
@@ -304,7 +267,7 @@ let dashboardRevision = 0;
 // Only redraw reading views while a local sync is running. Preserve open forms and search focus.
 function followRefresh() {
   clearTimeout(refreshTimer);
-  if (!personalMode || !db.refreshing || !["home", "library", "admin"].includes(view)) return;
+  if (!personalMode || !db.refreshing || !["home", "library", "admin", "prefs"].includes(view)) return;
   const reading = view;
   const paused = () => busy || modal.open || dateMenuOpen || view !== reading ||
     $(".drawer.open, .brief-popup:not([hidden])") || document.activeElement === $("#search");
@@ -317,8 +280,15 @@ function followRefresh() {
       db = next;
       if (db.refreshing) followRefresh();
       else {
-        draw();
-        toast("同步结束，可在「信息源」查看各来源状态");
+        if (view === "prefs") {
+          const list = $("#journalList");
+          if (list) {
+            const open = list.open;
+            $(".journal-subscriptions").outerHTML = journalSubscriptions();
+            if ($("#journalList")) $("#journalList").open = open;
+          }
+        } else draw();
+        toast("同步结束，可在「设置 → 期刊与来源」查看各来源状态");
       }
     } catch (e) {
       toast(e.message);
@@ -343,14 +313,19 @@ async function reload() {
 }
 
 async function go(pageName, state = "all") {
+  if (personalMode && isSetting(view)) {
+    if (pageName === view) return;
+    if (!leaveSettings(pageName)) return;
+  }
   if (pageName === "ablesci" && personalMode) db.ablesci = await api("ablesci");
+  if (pageName === "github" && personalMode) db.github = await api("github");
   view = pageName;
   team = false;
   topic = "all";
   term = "";
   feedMode = "all";
   limit = 15;
-  draft = null;
+  if (!personalMode || !isSetting(pageName)) draft = null;
   if (pageName === "home") activeEdition = null;
   if (personalMode && pageName === "insights") {
     insights.list = null;
@@ -365,7 +340,21 @@ async function go(pageName, state = "all") {
   if (view === "home") setTimeout(refreshMorning, 0);
 }
 
+function leaveSettings(next) {
+  if ($("#readingTools[aria-busy], #backupPanel[aria-busy]")) {
+    toast("设置正在保存，请稍候");
+    return false;
+  }
+  const loseRules = !isSetting(next) && draft && JSON.stringify(draft) !== JSON.stringify(pref());
+  if (loseRules || $("#page [data-edited]")) return confirm("还有设置未保存，离开会丢弃修改。确定离开吗？");
+  return true;
+}
+
 function searchLibrary(value) {
+  if (personalMode && isSetting(view) && !leaveSettings("library")) {
+    $("#search").value = term;
+    return;
+  }
   term = value.trim();
   limit = 15;
   topic = "all";
@@ -381,20 +370,19 @@ function searchLibrary(value) {
 
 function syncNav() {
   $$("[data-nav]").forEach((el) => {
-    const active = el.dataset.nav === view;
+    const active = el.dataset.nav === (personalMode && isSetting(view) ? "prefs" :
+      personalMode && ["log", "week"].includes(view) ? "home" : view);
     el.classList.toggle("active", active);
     if (active) el.setAttribute("aria-current", "page");
     else el.removeAttribute("aria-current");
   });
-  $("#moreTrigger")?.classList.toggle("active", !!$("#morePanel [aria-current='page']"));
 }
 
 function briefTools(id, label, contents) {
-  const nav = id === "more";
   return `<div class="brief-tools">
-    <button type="button" id="${id}Trigger" class="${nav ? "nav-tab" : "icon-btn"}" aria-expanded="false" aria-controls="${id}Panel"
+    <button type="button" id="${id}Trigger" class="icon-btn" aria-expanded="false" aria-controls="${id}Panel"
         data-act="briefTools:${id}" aria-label="${label}" title="${label}">
-      ${nav ? label + '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg>' : icon("more")}
+      ${icon("more")}
     </button>
     <div id="${id}Panel" class="brief-popup" role="group" aria-label="${label}" hidden>${contents}</div>
   </div>`;
@@ -434,11 +422,11 @@ function draw() {
   if (view === "admin" && !db.user.admin) view = "home";
   const savedCount = !personalMode && db.modules.favorites ? db.items.filter((i) => i.activity.save).length : 0;
   const navTab = (k) =>
-    `<button type="button" class="nav-tab ${view === k ? "active" : ""}" data-nav="${k}" data-act="go:${k}" ${view === k ? 'aria-current="page"' : ""}><span>${routes[k]}</span>${k === "saved" && savedCount ? `<em>${savedCount}</em>` : ""}</button>`;
+    `<button type="button" class="nav-tab ${view === k ? "active" : ""}" data-nav="${k}" data-act="go:${k}" ${view === k ? 'aria-current="page"' : ""}>${personalMode ? icon(k) : ""}<span>${routes[k]}</span>${k === "saved" && savedCount ? `<em>${savedCount}</em>` : ""}</button>`;
   const drawerTab = (k) =>
     `<button type="button" class="drawer-nav ${view === k ? "active" : ""}" data-nav="${k}" data-act="go:${k}">${icon(k)}<span>${routes[k]}</span>${k === "saved" ? `<em>${savedCount}</em>` : ""}</button>`;
 
-  const primaryTabs = personalMode ? ["home", "library", "insights"] : ["home", "library", "group"];
+  const primaryTabs = personalMode ? ["home", "library", "insights", "github"] : ["home", "library", "group"];
   if (!personalMode) {
     if (db.wechat) primaryTabs.splice(2, 0, "wechat");
     if (db.modules.favorites) primaryTabs.push("saved");
@@ -447,14 +435,10 @@ function draw() {
   }
   const secondaryTabs = ["log"];
   if (db.user.admin) secondaryTabs.push("admin");
-  const otherPages = [...(db.modules.weekly ? ["week"] : []), ...secondaryTabs,
-    ...(db.wechat ? ["wechat"] : []), "ablesci"];
-  const moreItems = personalMode ? otherPages.map(drawerTab).join("") + `<div class="brief-options">
-    ${db.modules.ris ? btn("ris", "导入 RIS", "upload", "drawer-nav") : ""}
-    <button type="button" class="drawer-nav" data-act="cycleFontSize" title="切换阅读字号">
-      <span class="aa" aria-hidden="true">Aa</span>阅读字号<em>${esc(fontSizeLabel())}</em>
-    </button>
-  </div>` : "";
+  const navigation = `<nav class="masthead-nav desk-only" aria-label="主导航">
+        <div class="nav-group">${primaryTabs.map(navTab).join("")}</div>
+        <div class="nav-group nav-secondary">${navTab("prefs")}${personalMode ? "" : secondaryTabs.map(navTab).join("")}</div>
+      </nav>`;
 
   root.innerHTML = `<div class="shell${personalMode ? " personal" : ""}">
   <header class="masthead">
@@ -464,13 +448,15 @@ function draw() {
           <button type="button" class="icon-btn mobile-only" data-act="menu" aria-label="打开导航" aria-expanded="false" aria-controls="mobile-nav">${icon("menu")}</button>
           <button type="button" class="brand-btn" data-act="go:home" aria-label="研讯早报首页">
             <img class="brand-seal" alt="" src="/assets/mark.svg" width="36" height="36">
-            <span class="brand-text"><strong class="brand-name">研讯 · ${personalMode ? "个人版" : "科研早报"}</strong><small class="brand-sub">THE DAILY IN RESEARCH</small></span>
+            ${personalMode ? '<strong class="brand-name">研讯</strong><span class="brand-edition">个人版</span>'
+              : '<span class="brand-text"><strong class="brand-name">研讯 · 科研早报</strong><small class="brand-sub">THE DAILY IN RESEARCH</small></span>'}
           </button>
         </div>
+        ${personalMode ? navigation : ""}
         <div class="masthead-right">
           <div class="search-box">
             ${icon("search")}
-            <input type="search" id="search" value="${esc(term)}" placeholder="搜索论文、方法、关键词或 DOI" aria-label="搜索内容">
+            <input type="search" id="search" value="${esc(term)}" aria-label="搜索论文、方法、关键词或 DOI" placeholder="${personalMode ? "搜索论文、关键词或 DOI" : "搜索论文、方法、关键词或 DOI"}">
             <kbd class="desk-only" title="按 Ctrl K 或 / 快速检索">Ctrl K</kbd>
           </div>
           <div class="utility-actions">
@@ -483,7 +469,6 @@ function draw() {
               ${icon("upload")}
               <span class="desk-only">分享</span>
             </button>`}
-            ${personalMode && db.wechat ? btn("wxQuick", "添加公众号", "wechat", "btn ghost compact-btn wx-quick") : ""}
             ${db.modules.manual ? btn("submit", "收录", "plus", "btn primary compact-btn") : ""}
             ${personalMode ? "" : `
             <button type="button" class="member-btn" data-act="account" title="${esc(db.user.name)} · 账号设置">
@@ -493,10 +478,7 @@ function draw() {
           </div>
         </div>
       </div>
-      <nav class="masthead-nav desk-only" aria-label="主导航">
-        <div class="nav-group">${primaryTabs.map(navTab).join("")}</div>
-        <div class="nav-group nav-secondary">${navTab("prefs")}${personalMode ? briefTools("more", "更多", moreItems) : secondaryTabs.map(navTab).join("")}</div>
-      </nav>
+      ${personalMode ? "" : navigation}
     </div>
   </header>
 
@@ -504,7 +486,7 @@ function draw() {
     <div class="drawer-head">${brand}${btn("closemenu", "关闭导航", "cross", "icon-btn only")}</div>
     ${personalMode ? `<div class="drawer-section">
       ${primaryTabs.map(drawerTab).join("")}${drawerTab("prefs")}
-    </div><div class="drawer-section"><div class="drawer-label">更多</div>${moreItems}</div>` : `
+    </div>` : `
     <div class="drawer-section">
       <div class="drawer-label">阅读室</div>
       ${primaryTabs
@@ -538,23 +520,259 @@ function draw() {
   followRefresh();
 }
 
-function heading(title, desc, tools = "", kicker = "") {
-  return `<header class="page-head"><div class="page-head-main">${kicker ? `<div class="page-kicker">${esc(kicker)}</div>` : ""}<h1>${esc(title)}</h1>${desc ? `<p class="page-desc">${esc(desc)}</p>` : ""}</div>${tools ? `<div class="page-head-tools">${tools}</div>` : ""}</header>`;
-}
-
 function refreshButton(primary = false) {
   if (db.refreshing) return `<button type="button" class="btn ghost" disabled aria-live="polite">${icon("sync")}正在同步…</button>`;
   return btn("refresh", primary ? "同步公开来源" : "同步", "sync", primary ? "btn primary" : "btn ghost compact-btn");
 }
 
+const topicExamples = [
+  ["大语言模型", "large language models"], ["城市热岛", "urban heat island"],
+  ["睡眠质量", "sleep quality"], ["教育公平", "educational equity"],
+  ["可再生能源", "renewable energy"], ["星系演化", "galaxy evolution"],
+];
+
+function githubProject(item, index) {
+  const original = item.intro && item.detail && item.detail !== item.intro;
+  return `<li class="repo-project">
+    <span class="repo-rank" aria-hidden="true">${String(index + 1).padStart(2, "0")}</span>
+    <article>
+      <header class="between wrap">
+        <h3>${ext(item.url, item.repo)}</h3>
+        <div class="row wrap">
+          ${item.language ? `<small>${esc(item.language)}</small>` : ""}
+          <span class="repo-stars">${icon("rating")}${esc(item.title)}</span>
+        </div>
+      </header>
+      <p>${esc(item.intro || item.detail || "暂无项目简介，点击项目名查看 README。")}</p>
+      ${item.audience ? `<p class="repo-audience"><strong>适用场景</strong>　${esc(item.audience)}</p>` : ""}
+      ${original ? `<details><summary>查看原文简介</summary><p>${esc(item.detail)}</p></details>` : ""}
+    </article>
+  </li>`;
+}
+
+function githubPage() {
+  const g = db.github;
+  const weekly = g.items.filter(x => x.kind === "weekly");
+  const updates = g.items.filter(x => x.kind !== "weekly");
+  const active = g.weekly || g.repos.length;
+  const status = g.weeklyStatus;
+  const desc = [];
+  if (g.lastSync) desc.push("最近同步 " + g.lastSync.slice(0, 16).replace("T", " "));
+  if (g.weekly && g.mobile) desc.push("微信周报 · 周一 08:10（北京时间）" + (g.nextWeekly ? " · 下期 " + g.nextWeekly : ""));
+  const tools = (active ? btn("githubRefresh", "刷新", "sync", "btn ghost compact-btn") : "") +
+    btn("githubSettings", "管理订阅", "prefs", "btn primary compact-btn");
+  return `<div class="repo-report">
+    ${heading("GitHub 周报", desc.join("\n"), tools, g.weekOf ? "WEEK OF " + g.weekOf : "GITHUB TRENDING")}
+    ${g.error ? `<p class="issue-warning" role="status">${esc(g.error)}</p>` : ""}
+    ${g.weekly && g.mobile && status?.message ? `<p class="fine" role="status">${shortDate(status.date)}　${esc(status.message)}</p>` : ""}
+    ${!active ? empty("开启周报，每周阅读 GitHub 热门项目介绍，也可单独关注仓库。") : ""}
+    ${g.weekly ? `<section aria-labelledby="repoWeekly">
+      <div class="between wrap repo-heading">
+        <h2 id="repoWeekly">本周热门${weekly.length ? `<small>${weekly.length} 个项目</small>` : ""}</h2>
+        ${ext("https://github.com/trending?since=weekly", "GitHub Trending 周榜")}
+      </div>
+      ${g.generating ? '<p class="fine" role="status">正在生成中文项目介绍，完成后将自动更新。</p>'
+        : weekly.some(x => x.intro) ? '<p class="fine">中文介绍由 AI 根据公开简介及可获取的 README 摘选整理，未经实测。点击项目名查看仓库。</p>' : ""}
+      ${weekly.length ? `<ol class="repo-ranking">${weekly.map(githubProject).join("")}</ol>` :
+        '<p class="sub">暂未取得本周榜单，请稍后刷新。</p>'}
+    </section>` : ""}
+    ${g.repos.length ? `<section aria-labelledby="repoFollowing">
+      <div class="between wrap repo-heading">
+        <h2 id="repoFollowing">关注的仓库<small>${g.repos.length} 个</small></h2>
+        <small>${esc(({ daily: "每日更新", releases: "仅正式版", weekly: "每周一汇总" })[g.mode])}</small>
+      </div>
+      <div class="row wrap repo-follows">${g.repos.map(repo => ext("https://github.com/" + repo, repo)).join("")}</div>
+      ${updates.map(x => `<div class="repo-entry">
+        <div class="row wrap">${tag(x.kind === "release" ? "正式发布" : "代码更新")}
+          ${ext(x.url, x.repo)}<small>${shortDate(x.date)}</small></div>
+        <strong>${esc(x.title)}</strong>${x.detail ? `<p class="fine">${esc(x.detail)}</p>` : ""}
+      </div>`).join("") || '<p class="sub">近一周暂无符合订阅条件的更新。</p>'}
+    </section>` : ""}
+  </div>`;
+}
+
+let githubTimer;
+function followGithub() {
+  clearTimeout(githubTimer);
+  if (view !== "github" || !db.github.generating) return;
+  const current = db.github;
+  githubTimer = setTimeout(async () => {
+    if (view !== "github" || current !== db.github) return;
+    if (modal.open || busy || document.hidden) return followGithub();
+    try {
+      const next = await api("github");
+      if (view !== "github" || current !== db.github) return;
+      if (modal.open || busy || next.generating) return followGithub();
+      db.github = next;
+      page();
+    } catch (err) {
+      toast(err.message);
+    }
+  }, 4000);
+}
+
+function githubSettings() {
+  const g = db.github;
+  show("GitHub 周报与关注", `<form id="githubConfig" class="stack">
+    <label class="check-row"><input name="weekly" type="checkbox" ${checked(g.weekly)}>订阅 GitHub 全站周榜前 10 个项目</label>
+    <div>
+      <label class="check-row"><input name="introductions" type="checkbox" aria-describedby="introPrivacy" ${checked(g.introductions)} ${g.weekly ? "" : "disabled"}>DeepSeek 中文项目介绍</label>
+      <p class="fine" id="introPrivacy">每周最多 10 个项目。将公开项目名、简介和 README 摘选发送至已配置的 DeepSeek 账号，按量计费。本周榜单固定，刷新不会重复计费。</p>
+    </div>
+    <label>关注公开仓库
+      <textarea name="repos" rows="3" placeholder="每行一个 owner/repo 或完整 GitHub 仓库网址">${esc(g.repos.join("\n"))}</textarea>
+    </label>
+    <p class="fine">最多 8 个仓库，无需登录。留空只看热门。</p>
+    <label>关注项目更新
+      <select name="mode">${[["daily","每天有正式版或代码更新时"],["releases","仅正式版本发布时"],["weekly","每周一汇总"]].map(([k,v]) =>
+        `<option value="${k}" ${g.mode === k ? "selected" : ""}>${v}</option>`).join("")}</select>
+    </label>
+    <div>
+      <label class="check-row"><input type="checkbox" name="mobile" ${checked(g.mobile)}>接收微信推送</label>
+      <p class="fine">需在「设置 → 微信推送」开启自动推送。周榜每周一 08:10（北京时间）单独发送，错过可在当周补发。关注项目更新随自动晨报发送。</p>
+    </div>
+    <div class="row wrap"><button type="submit" class="btn primary">保存并同步</button>
+      <span id="githubStatus" class="fine" role="status">${g.weekly && g.mobile && g.nextWeekly ? "下期周报 " + esc(g.nextWeekly) : ""}</span></div>
+  </form>`);
+  const { weekly, introductions } = $("#githubConfig").elements;
+  weekly.addEventListener("change", () => { introductions.disabled = !weekly.checked; });
+}
+
+function postVotes(o) {
+  const live = get(o.id);
+  if (!isDailyPost(live)) return "";
+  return `<div class="row wrap post-votes" data-post="${o.id}">
+    ${[[1, "有帮助"], [-1, "不感兴趣"]].map(([vote, label]) => {
+      const on = live.wxVote === vote;
+      return `<button type="button" aria-pressed="${on}" class="pick-btn ${on ? "active" : ""}" data-act="postVote:${o.id}:${on ? 0 : vote}">${on ? "撤销" : ""}${label}</button>`;
+    }).join("")}
+  </div>`;
+}
+
+function postHistory() {
+  const entries = db.items.filter(o => isDailyPost(o) && o.wxVote);
+  show("推文反馈", `<p class="fine">只调整相近主题的推文顺序，不影响论文推荐。可随时撤销。</p>` +
+    (entries.map(o => `<div class="repo-entry"><strong>${esc(o.title)}</strong>${postVotes(o)}</div>`).join("") || "还没有推文反馈。"), "WECHAT");
+}
+
+function queryNotice(p) {
+  if ((!p.search_mode || p.search_mode === "default") && !db.modules.topic_search)
+    return "沿用固定查询，本地筛选词不会自动用于数据库检索。";
+  const search = p.query_terms?.length && p.search_mode !== "default" ? "单独填写的公开检索词" : "关注词";
+  return p.search_mode === "bilingual"
+    ? `同步时将${search}和词典匹配的中英文同义词发给检索平台，跨期刊查找。超过 18 个词时按日分批轮换。`
+    : `同步时将前 18 个有效${search}发给检索平台，跨期刊查找。`;
+}
+
+function searchOptions(p) {
+  const mode = p.search_mode || "default";
+  const legacy = !db.modules.topic_search;
+  return `<details id="searchOptions">
+    <summary>主题检索<small>${mode === "bilingual" ? "中英文扩展" : legacy && mode === "default" ? "沿用原有检索" : "按原词检索"}</small></summary>
+    <div class="stack">
+      <label>OpenAlex 与 arXiv 的查询方式
+        <select id="queryMode" data-rule="search_mode">
+          <option value="default">${legacy ? "沿用旧版的固定查询，不发送本地关注词" : "直接使用关注词"}</option>
+          ${legacy ? '<option value="literal"' + (mode === "literal" ? " selected" : "") + '>按主题检索</option>' : '<option value="literal"' + (mode === "literal" ? " selected" : "") + '>单独设置检索词</option>'}
+          <option value="bilingual" ${mode === "bilingual" ? "selected" : ""}>按主题检索并补充中英文同义词</option>
+        </select>
+      </label>
+      <label id="queryLabel" ${mode === "default" ? "hidden" : ""}>公开检索词（可选）
+        <textarea id="queryTerms" rows="2" placeholder="留空时使用关注词，也可单独填写最多 18 个词">${esc((p.query_terms || []).join("，"))}</textarea>
+      </label>
+      <p class="fine">只填写可公开的词，每词最多 80 字。词典外的专业术语按原词检索，建议补上英文。可在「期刊与来源」选择平台。</p>
+      <div class="row wrap">${btn("queryPreview", "预览检索式", "", "btn ghost")}</div>
+      <div id="queryResult" class="query-result" role="status"></div>
+    </div>
+  </details>`;
+}
+
+async function previewQuery(start) {
+  const target = $(start ? "#startPreview" : "#queryResult");
+  const mode = start ? ($("#startExpand").checked ? "bilingual" : "literal") : $("#queryMode").value;
+  const interests = splitTerms($(start ? "#startTerms" : "#paperTerms").value);
+  const words = !start && mode !== "default" ? splitTerms($("#queryTerms").value) : [];
+  const fixed = !start && mode === "default" && !db.modules.topic_search;
+  const result = await api("query-preview", { words: words.length ? words : interests, interests, bilingual: mode === "bilingual" });
+  if (!target.isConnected) return;
+  const providers = start ? Array.from($("#startTopics").querySelectorAll("input[name=source]:checked"), x => x.value)
+    : ["openalex", "arxiv"].filter(k => db.modules[k] && (k !== "arxiv" || draft.topics.paper.preprints));
+  target.innerHTML = (fixed ? "沿用原有固定检索，关注词仅在本机参与筛选。" : !providers.length ? "尚未启用主题检索来源。" :
+    !result.terms.length ? "没有有效查询词，主题检索将暂停。" :
+    `<p>今日检索 ${result.terms.length} 个词${result.batches > 1 ? ` · 共 ${result.total} 个词，每天轮换一批（${result.batch}/${result.batches}）` : ""}${result.added.length ? " · 扩展词 " + esc(result.added.join("、")) : ""}</p>` +
+    providers.map(k => `<strong>${k === "arxiv" ? "arXiv" : "OpenAlex"}</strong>${result.queries[k].map(q => `<code>${esc(q)}</code>`).join("")}`).join("")) +
+    (result.support.length ? `<p>辅助词 · ${esc(result.support.join("、"))}。仅命中辅助词且没有明确项目依据的论文不会补位。</p>` : "");
+}
+
+function firstSubscription() {
+  return `<section class="welcome start-reading" aria-labelledby="welcomeTitle">
+    <header class="between wrap"><span class="page-kicker">设置第一份晨报</span><span class="fine">随时可在「设置 → 论文订阅」中修改</span></header>
+    <div class="starter-layout">
+      <form id="startTopics" class="stack">
+        <h1 id="welcomeTitle">你想追踪什么研究？</h1>
+        <label for="startTerms">输入你的研究方向，多个用逗号分隔。默认跨期刊检索。</label>
+        <textarea id="startTerms" name="terms" rows="2" required aria-describedby="startHint" placeholder="输入研究主题，或点击下方示例"></textarea>
+        <div class="row wrap topic-examples">${topicExamples.map(([label], i) => btn("example:" + i, label, "", "pick-btn")).join("")}</div>
+        <fieldset class="search-options">
+          <legend>检索来源</legend>
+          <div class="row wrap">
+            <label class="check-row"><input type="checkbox" name="source" value="openalex" ${checked(db.modules.openalex)}>OpenAlex · 期刊论文</label>
+            <label class="check-row"><input type="checkbox" name="source" value="arxiv" ${checked(db.modules.arxiv && db.rules.topics.paper.preprints)}>arXiv · 预印本</label>
+          </div>
+        </fieldset>
+        <div class="row wrap"><label class="check-row"><input id="startExpand" name="expand" type="checkbox" ${checked(db.rules.search_mode === "bilingual")}>补充已知的中英文同义词</label>
+          ${btn("queryPreview:start", "预览检索式", "", "text-link")}</div>
+        <div id="startPreview" class="query-result" role="status"></div>
+        <p id="startHint" class="fine">同步时会把检索词发给所选平台。词典未收录的术语按原词检索，建议补上英文。开启扩展后，超过 18 个词会按日分批轮换。</p>
+        <div class="row wrap"><button class="btn primary" type="submit">${icon("sync")}保存并同步</button>
+          ${btn("go:prefs", "打开论文订阅", "", "text-link")}</div>
+      </form>
+      <aside class="stack">
+        <h2>也可以从这里开始</h2>
+        <div>${btn("journalSearch", "添加期刊", "plus", "btn ghost")}
+          <p class="fine">搜刊名或 ISSN，核对出版方后点「订阅」。可单独跟踪期刊，也可与主题检索一起用。</p></div>
+        ${db.modules.ris ? `<div>${btn("ris", "导入 RIS", "upload", "btn ghost")}<p class="fine">已有文献清单？导入 RIS 文件即可在本机阅读题录。</p></div>` : ""}
+        <p class="fine">微信、公众号和 AI 导读默认关闭。读论文无需配置这些服务。</p>
+      </aside>
+    </div>
+  </section>`;
+}
+
+function journalSearch() {
+  show("添加期刊", `<form class="stack" id="journalQuery">
+    <p class="fine">① 搜索完整刊名或 ISSN　② 核对出版方和 ISSN　③ 点击「订阅」</p>
+    <div class="journal-query">
+      <input aria-label="期刊名称或 ISSN" name="query" type="search" maxlength="160" required placeholder="输入刊名全称或 8 位 ISSN">
+      <button class="btn primary" type="submit">搜索期刊</button>
+    </div>
+    <p class="fine">搜索词将发送至 Crossref。ISSN 是期刊的 8 位编号，通常可在期刊官网的介绍页找到。</p>
+    </form><div id="journalResults" class="stack" role="status"></div>
+    <p class="fine">订阅即时生效，研讯将同步近期题录。晨报仍按你的关注词和筛选条件选文。</p>`);
+  $("#journalQuery input").focus();
+}
+
+function journalResults(items) {
+  return items.map(({ name, issn, publisher, code }) => {
+    return `<div class="between source">
+      <div class="source-info"><strong>${esc(name)}</strong><small>ISSN ${esc(issn)} · ${esc(publisher || "出版方未提供")}</small></div>
+      ${code && db.modules[code] ? tag("已订阅", "ok") : btn("journalFollow:" + issn, code ? "恢复订阅" : "订阅", "", "btn ghost")}
+    </div>`;
+  }).join("") || `<p>Crossref 没找到这本期刊。请改用英文全称，或从期刊官网复制 ISSN 再搜一次。若仍未收录，可用研究方向跨期刊检索，或导入 RIS 题录。</p>`;
+}
+
 function welcome() {
+  const paper = db.rules.topics.paper;
+  if (db.modules.topic_search && paper.enabled && !paper.any.length && !db.refreshing &&
+      !db.sources.some((v) => v.kind === "journal" && db.modules[v.code])) return firstSubscription();
   const terms = trackedKeywords();
   const errors = db.health.filter((h) => db.modules[h.code] && h.error).length;
   const message = db.refreshing
     ? "同步完成后会自动显示结果。你也可以先导入已有文献。"
     : errors
-      ? `${errors} 个来源同步失败。可在信息源中查看原因，或先导入本地题录。`
-      : "从公开来源获取新论文，或导入已有题录。研讯会按关注词和阅读反馈筛选晨报，收藏、想读和已读会汇入周报。";
+      ? `${errors} 个来源同步失败。可在「设置 → 期刊与来源」中查看原因，或先导入本地题录。`
+      : db.modules.topic_search && db.health.some((h) => db.modules[h.code] && h.success)
+        ? "暂未找到论文。试试更短的英文关键词，或在「设置 → 期刊与来源」里添加期刊，再同步一次。"
+        : "从公开来源获取新论文，或导入已有题录。研讯会按关注词和阅读反馈筛选晨报。";
   return `<section class="welcome" aria-labelledby="welcomeTitle">
     <header class="between wrap"><span class="page-kicker">我的晨报</span><time class="mono-date">${formatToday()}</time></header>
     <div class="welcome-main">
@@ -567,12 +785,12 @@ function welcome() {
           ${errors || db.refreshing ? btn("go:admin", "查看同步状态", "arrow", "text-link") : ""}
         </div>
       </div>
-      <img class="welcome-art" src="/assets/lattice.svg" alt="">
+      ${db.modules.topic_search ? "" : '<img class="welcome-art" src="/assets/lattice.svg" alt="">'}
     </div>
     <footer class="between wrap">
       <div>
         <h2>我的关注词</h2>
-        <p>${terms.length ? esc(terms.slice(0, 5).join("  /  ")) + (terms.length > 5 ? ` 等 ${terms.length} 个` : "") : "暂未限定关键词，可从研究方向预设开始。"}</p>
+        <p>${terms.length ? esc(terms.slice(0, 5).join("  /  ")) + (terms.length > 5 ? ` 等 ${terms.length} 个` : "") : "暂未限定关键词。可在「设置 → 论文订阅」里填写论文关注词。"}</p>
       </div>
       ${btn("go:prefs", "调整订阅", "prefs", "btn ghost")}
     </footer>
@@ -935,8 +1153,31 @@ async function insightAction(action, id, button) {
 }
 
 function page() {
+  clearTimeout(autoGuideTimer);
   syncNav();
-  const el = $("#page");
+  let el = $("#page");
+  if (personalMode && isSetting(view)) {
+    el.innerHTML = settingsFrame(view, db);
+    el = el.querySelector(".settings-body");
+    if (view === "backups") {
+      mountBackups(el, api);
+      return;
+    }
+    if (view === "push" || view === "tools") {
+      el.innerHTML = view === "push" ? pushPage(db.rules) : toolsPage(db, fontSizeLabel());
+      initReadingTool(view === "push");
+      return;
+    }
+    if (view === "models") {
+      el.innerHTML = optionalServices();
+      return;
+    }
+  }
+  if (personalMode && view === "github") {
+    el.innerHTML = githubPage();
+    followGithub();
+    return;
+  }
   if (personalMode && view === "insights") {
     el.innerHTML = insightsPage();
     if (!insights.data && !insights.pending) loadInsights();
@@ -948,7 +1189,9 @@ function page() {
   }
   if (view === "wechat" && db.wechat) {
     el.innerHTML = wechatPage();
-    if (personalMode) mountWxFinder(el.querySelector(".wx-finder"));
+    if (personalMode) mountWeread(el.querySelector(".wr-panel"), {
+      api, reload, show, toast, modal, wechat: () => db.wechat,
+    });
     return;
   }
   if (view === "prefs") {
@@ -1052,7 +1295,8 @@ function page() {
   if (term) {
     const q = term.toLowerCase();
     a = db.items.filter((x) =>
-      [x.code, x.title, x.authors, x.journal, x.source, x.doi, x.summary, x.excerpt, ...x.tags]
+      [x.code, x.title, x.authors, x.journal, x.source, x.doi, x.summary, x.excerpt,
+       x.libraryGuide?.heading, x.libraryGuide?.abstract_zh, x.libraryGuide?.method, ...x.tags]
         .join(" ")
         .toLowerCase()
         .includes(q),
@@ -1107,12 +1351,13 @@ function page() {
         : group
           ? "由课题组独立设置，仅显示公共来源。"
           : view === "library"
-            ? personalMode ? (readingList ? "" : "按科研兴趣和时效排序，保留我的阅读记录。搜索可查找其他文献。") : `共 ${a.length} 条记录，包含个人收录与课题组公开内容。`
+            ? personalMode ? "" : `共 ${a.length} 条记录，包含个人收录与课题组公开内容。`
             : view === "saved"
               ? "仅本人可见的个人阅读清单。"
               : "你向课题组公开分享过的文献与资讯。",
-    (library ? projectPicker() : "") + (library && !term ? refreshButton() : tools) + readingCheckButton(list.length),
-    term ? "SEARCH INDEX" : "",
+    (library ? libraryTranslateButton(list.slice(0, limit), true) : "") +
+      (library && !term ? refreshButton() : tools) + readingCheckButton(list.length),
+    term && !library ? "SEARCH INDEX" : "",
   );
   if (isHome) {
     const issue = currentIssue;
@@ -1142,6 +1387,10 @@ function page() {
             <strong>最近两周</strong>
             <button type="button" class="date-menu-close" data-act="closeDateMenu" aria-label="关闭">${icon("cross")}</button>
           </div>
+          ${personalMode ? `<div class="date-archives">
+            ${btn("go:log", "往期存档", "log", "text-link")}
+            ${db.modules.weekly ? btn("go:week", "每周回顾", "week", "text-link") : ""}
+          </div>` : ""}
           <div class="date-menu-list">${fourteen
             .map((d) => {
               const has = dailyMap.has(d.iso) || d.iso === db.today?.period;
@@ -1172,7 +1421,7 @@ function page() {
       <div class="edition-side">
         <div class="edition-controls">
           <div class="date-control">
-            <button type="button" class="date-trigger" data-act="toggleDateMenu" aria-haspopup="dialog" aria-expanded="${dateMenuOpen}">
+            <button type="button" class="date-trigger" data-act="toggleDateMenu" ${personalMode ? 'title="选择日期、查看往期存档与回顾"' : ""} aria-haspopup="dialog" aria-expanded="${dateMenuOpen}">
               <span class="date-main"><strong>${esc(dp.md)}</strong><span class="date-wd">${esc(dp.wd)}</span></span>
               <svg viewBox="0 0 16 16" aria-hidden="true"><path d="${dateMenuOpen ? "m4 10 4-4 4 4" : "m4 6 4 4 4-4"}"/></svg>
             </button>
@@ -1188,7 +1437,6 @@ function page() {
       head += `<p class="issue-warning">本期有 ${issue.problems.length} 个相关来源未同步成功，已保留可用内容。${personalMode && db.user.admin ? btn("go:admin", "查看来源", "arrow", "text-link") : ""}</p>`;
   }
 
-  head += statusTabs;
   if (group) {
     head += `<div class="subnav-bar">${btn("board:all", "群内推荐", "", "subtab " + (!board ? "active" : ""))}${btn("board:board", "成员分享", "", "subtab " + (board ? "active" : ""))}</div>`;
   }
@@ -1358,7 +1606,7 @@ function page() {
   }
 
   const feed = `<div class="feed-col">
-    ${multiTopic || hasClues ? tabs : ""}
+    ${library ? `<div class="library-filters">${statusTabs}<div class="library-selects">${projectPicker()}${multiTopic || hasClues ? tabs : ""}</div></div>` : tabs}
     ${aiBanner}
     ${
       list.length
@@ -1392,7 +1640,16 @@ function page() {
     }
   </div>`;
 
-  el.innerHTML = head + (library ? feed : `<div class="editorial-grid">${feed}${rail(a, group)}</div>`);
+  if (library) {
+    const entering = !$(".library-page");
+    el.innerHTML = `<section class="library-page">${head}${feed}</section>`;
+    if (db.autoGuides) {
+      el.querySelector(".page-head-main").insertAdjacentHTML("beforeend", autoGuideControl());
+      followLibraryGuides(entering);
+    }
+  } else {
+    el.innerHTML = head + `<div class="editorial-grid">${feed}${rail(a, group)}</div>`;
+  }
 }
 
 function renderSummary(text, cls = "entry-summary") {
@@ -1414,7 +1671,7 @@ function editionHeroSvg(items) {
   const day = (db?.today?.period || db?.time || "").slice(0, 10) || "DAILY";
   const mmdd = day.length === 10 ? day.slice(5).replace("-", ".") : day;
   const tags = [...new Set(items.flatMap((x) => x.tags || []))].slice(0, 3);
-  const sub = tags.length ? tags.join(" · ") : "计算材料 · 文献速览";
+  const sub = tags.length ? tags.join(" · ") : "文献速览";
   return `<div class="tldr-hero-art" aria-hidden="true">
     <svg viewBox="0 0 280 210" width="100%" height="100%" xmlns="http://www.w3.org/2000/svg">
       <rect width="280" height="210" fill="#f2f0e9"/>
@@ -1510,20 +1767,20 @@ function guideSource(guide) {
   return guide?.heading ? "AI 译题" : "";
 }
 
-function guideContent(guide, o, prose = "detail") {
+function guideContent(guide, o, prose = "detail", compact = false) {
   if (!guide) return "";
-  const points = [["主要研究", guide.method], ["创新点", guide.innovation], ["参考价值", guide.relevance]]
+  const points = [["主要研究", !compact && guide.method], ["创新点", guide.innovation], ["参考价值", guide.relevance]]
     .filter(([, text]) => text)
     .map(([label, text]) => `<p class="${prose}"><strong>${label}</strong>${esc(text)}</p>`)
     .join("");
   if (!points && !guide.abstract_zh) return "";
-  const fold = (label, text) => text
-    ? `<details><summary>${label}</summary><p class="${prose}">${esc(text)}</p></details>` : "";
+  const fold = (label, text, open = false) => text
+    ? `<details${open ? " open" : ""}><summary>${label}</summary><p class="${prose}">${esc(text)}</p></details>` : "";
   // The archived excerpt may be shorter than the public source used for translation.
   const original = guide.original;
   return `<div class="daily-guide">
     ${points}
-    ${fold(guide.abstract_excerpt ? "中文摘要（节选）" : "中文摘要", guide.abstract_zh)}
+    ${fold(guide.abstract_excerpt ? "中文摘要（节选）" : "中文摘要", guide.abstract_zh, compact)}
     ${original ? fold("摘要原文", original) : fold("原始摘录", o.excerpt)}
     ${o.generated && o.summary !== o.excerpt ? fold("单篇 AI 解读", o.summary) : ""}
   </div>`;
@@ -1556,7 +1813,7 @@ function dailyPost(o, idx) {
     ${excerpt ? `<p class="${compact ? "sub" : "mag-prose"}">${esc(excerpt)}</p>` : ""}
     <div class="between wrap${compact ? "" : " mag-foot"}">
       ${o.reason ? `<small>入选依据　${esc(o.reason)}</small>` : ""}
-      <div class="row wrap">${ext(o.url, "阅读推文", o)}${saveButton(o)}</div>
+      <div class="row wrap">${postVotes(o)}${ext(o.url, "阅读推文", o)}${saveButton(o)}</div>
     </div>
   </article>`;
 }
@@ -1577,7 +1834,7 @@ function magazineArticle(o, idx) {
       ${label ? `<span class="marker">${label}</span>` : ""}
       ${personalMode ? "" : `<span class="mono-code">${esc(o.code)}</span>`}
     </div>
-    <h2 class="mag-title">${personalMode ? `<button type="button" title="查看详情" class="titlebtn mag-title-btn" data-act="detail:${o.id}">${esc(o.headline || o.title)}</button>` : esc(o.headline || o.title)}</h2>
+    <h2 class="mag-title">${personalMode ? `<button type="button" title="${isPaper(o) ? readingHint : "查看详情"}" class="titlebtn mag-title-btn" data-act="detail:${o.id}">${esc(o.headline || o.title)}</button>` : esc(o.headline || o.title)}</h2>
     ${showOrig ? `<p class="mag-orig">${esc(o.title)}</p>` : ""}
     ${
       o.image && !isPdfUrl(o.image)
@@ -1592,6 +1849,7 @@ function magazineArticle(o, idx) {
         ? `<details class="mag-fold"><summary>查看原始摘录</summary><p class="fine">${esc(o.excerpt)}</p></details>`
         : ""
     }
+    ${isPaper(get(o.id)) ? provenance(get(o.id), db.items, o.reason) : ""}
     ${readingMarker(o)}
     <div class="mag-foot between wrap">
       <div class="row wrap">
@@ -1992,7 +2250,8 @@ function saveButton(o, inDetail = false) {
       const label = markLabels[action];
       const name = action === "save" ? label : "标为" + label;
       const title = pressed ? "取消" + label : name;
-      return `<button type="button" class="paper-mark mark-${action}" data-act="${action}:${o.id}" aria-pressed="${pressed}" title="${title}">
+      const key = ["home", "library"].includes(view) && markKeys[action];
+      return `<button type="button" class="paper-mark mark-${action}" data-act="${action}:${o.id}" aria-pressed="${pressed}" ${key ? `aria-keyshortcuts="${key}" title="${title}（${key}）"` : `title="${title}"`}>
         ${icon(action === "save" ? "saved" : action)}${inDetail && action === "want" && !pressed ? name : label}${!inDetail && action === "read" ? stars : ""}
       </button>`;
     }).join("");
@@ -2035,27 +2294,40 @@ function feedbackReason(feedback, title = "阅读反馈") {
   return `<div class="learning-match">${tag(title + " " + label, bonus > 0 ? "ok" : bonus < 0 ? "warn" : "")} ${reasons.map(esc).join(" · ")}</div>`;
 }
 
+function libraryIntro(o, guide) {
+  const lead = guide.method || guide.abstract_zh || guide.innovation || o.summary || o.excerpt;
+  return `${o.title !== guide.heading ? `<p class="entry-original">${esc(o.title)}</p>` : ""}
+    ${renderSummary(lead, guide.method ? "entry-method" : "entry-summary")}`;
+}
+
 function entry(o, g = false) {
   const post = isDailyPost(o);
+  const library = view === "library" && !g && isPaper(o);
+  const guide = library && o.libraryGuide;
+  const content = guideContent(guide, o, "detail", true);
   const kws = view === "library" && !term && readingTab === "all" && o.libraryReason
     ? "匹配 · " + o.libraryReason : (o.actions || o.tags.slice(0, 3)).join(" · ");
-  return `<article class="entry topic-${o.topic}">
+  return `<article class="entry topic-${o.topic}"${library ? ` data-library-doc="${o.id}"` : ""}>
     <div class="entry-gutter" aria-hidden="true">
       <span class="entry-code">${esc(o.code)}</span>
       <span class="entry-date">${shortDate(itemDate(o))}</span>
     </div>
     <div class="entry-body">
       <div class="entry-kicker">
+        ${library ? `<span class="entry-code-inline">${esc(o.code)}</span>` : ""}
         ${post ? '<span class="marker">公众号推文</span>' : rubric(o.topic)}
         ${o.type === "clue" && !post ? `<span class="marker warn">线索</span>` : ""}
         ${o.private ? `<span class="marker">私有</span>` : ""}
         <span class="entry-source">${esc(o.journal || o.source)}</span>
         <span class="entry-date-inline">${shortDate(itemDate(o))}</span>
+        ${guide ? `<span class="entry-guide-source">${icon("star")}${guideSource(guide)}</span>` : ""}
+        ${library ? libraryTranslateButton([o]) : ""}
+        ${library && kws ? `<span class="entry-match">${esc(kws)}</span>` : ""}
       </div>
       <div class="entry-main-row">
         <div class="entry-text-col">
-          <h2 class="entry-title"><button type="button" class="titlebtn entry-title-btn" data-act="${(g ? "gdetail:" : "detail:") + o.id}">${esc(post ? o.title : o.headline || o.title)}</button></h2>
-          ${renderSummary(post ? postExcerpt(o) : o.summary || o.excerpt, "entry-summary")}
+          <h2 class="entry-title"><button type="button" class="titlebtn entry-title-btn" ${library ? `title="${readingHint}"` : ""} data-act="${(g ? "gdetail:" : "detail:") + o.id}">${esc(post ? o.title : guide?.heading || o.headline || o.title)}</button></h2>
+          ${guide ? libraryIntro(o, guide) : renderSummary(post ? postExcerpt(o) : o.summary || o.excerpt)}
         </div>
         ${
           o.image && !isPdfUrl(o.image)
@@ -2063,14 +2335,19 @@ function entry(o, g = false) {
             : ""
         }
       </div>
+      ${isPaper(o) && !g ? provenance(get(o.id) || o, db.items, o.reason) : ""}
       ${readingMarker(o)}
       <div class="entry-foot">
         <div class="entry-notes">
-          <span class="entry-code-inline">${esc(o.code)}</span>
-          ${kws ? `<span class="entry-keywords">${esc(kws)}</span>` : ""}
-          ${kws && o.evidence ? `<span class="sep">·</span>` : ""}
-          ${o.evidence ? `<span class="entry-evidence">${esc(o.evidence)}</span>` : ""}
+          ${!library ? `<span class="entry-code-inline">${esc(o.code)}</span>` : ""}
+          ${kws && !library ? `<span class="entry-keywords">${esc(kws)}</span>` : ""}
+          ${!library && kws && o.evidence ? `<span class="sep">·</span>` : ""}
+          ${!guide && o.evidence ? `<span class="entry-evidence">${esc(o.evidence)}</span>` : ""}
         </div>
+        ${content ? `<details class="entry-guide">
+          <summary>${icon("want")}${guide.abstract_zh ? "研究导读与摘要" : "中文导读"}<svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg></summary>
+          ${content}
+        </details>` : ""}
         <div class="entry-tools">${ext(o.url, "原文", o)}${personalMode && view === "library" ? `<span data-reading-quick="${o.id}">${zoteroButton(o, true)}</span>` : ""}${saveButton(o)}${shareButton(o, "分享")}</div>
       </div>
     </div>
@@ -2157,227 +2434,18 @@ function rail(a, g) {
   </aside>`;
 }
 
-const wxNameKey = (v) =>
-  v.normalize("NFKC").toLowerCase().replace(/[\s\u200b-\u200f\-_.·]+/gu, "");
-
-function wxMatches(query) {
-  const q = wxNameKey(query);
-  const entries = Object.entries(db.wechat.catalog).filter(
-    ([key, name]) => wxNameKey(name).includes(q) || wxNameKey(key).includes(q),
-  );
-  if (!personalMode) return entries;
-  for (const [key, { name }] of Object.entries(db.wechat.builtins || {})) {
-    if (wxNameKey(name).includes(q) && !entries.some(([feed]) => feed === key)) entries.push([key, name]);
-  }
-  for (const { feed, name } of db.wechat.subscriptions) {
-    if (feed.startsWith("rss-") && !db.wechat.catalog[feed] && wxNameKey(name).includes(q)) entries.push([feed, name]);
-  }
-  return entries.sort((a, b) => (wxNameKey(b[1]) === q) - (wxNameKey(a[1]) === q));
-}
-
-const wxArticleLink = (text) =>
-  text.split("://").length === 2 && /https?:\/\/mp\.weixin\.qq\.com\/s(?:\/[\w-]+|\?[^\s]+)/i.test(text);
-
-function wxRssOffer(url) {
-  if (/^https?:\/\/mp\.weixin\.qq\.com(?:\/|$)/i.test(url))
-    return '<p class="sub">请粘贴完整的微信文章链接，或该公众号的公开 RSS/Atom 地址。</p>';
-  // Only a local format check. The server validates the host and its resolved addresses.
-  const host = /^https:\/\/([a-z0-9.-]+\.[a-z]{2,63})(?::443)?(?:\/[\w./~-]*)?$/i.exec(url)?.[1];
-  if (!host || /\.(?:local|localhost|internal|lan|home\.arpa)$/i.test(host) || url.length > 2048)
-    return '<p class="sub">请使用单个公众号的公开 HTTPS 订阅地址，不含登录信息、密钥或查询参数。</p>';
-  return `<div class="wx-result between wrap">
-    <div><strong>${esc(host)}</strong><p class="fine">仅支持单个公众号的公开 RSS 或 Atom 源。点击订阅后读取。</p></div>
-    <button type="button" class="btn primary" data-wx-rss>订阅此 RSS</button>
-  </div>`;
-}
-
-function wxFinder() {
-  return `<div class="wx-finder stack">
-    <input type="search" class="wx-query" aria-label="公众号名称、微信文章链接或公开 RSS/Atom 地址" placeholder="公众号名称、文章链接或 RSS/Atom" autocomplete="off" maxlength="4096">
-    <div class="wx-notice sub" role="status"></div>
-    <div class="wx-matches" aria-live="polite"></div>
-    <div class="wx-article"></div>
-    <div class="between wrap">
-      <span class="fine wx-count"></span>
-      <button type="button" class="text-link" data-wx-refresh>更新目录</button>
-    </div>
-    <p class="fine">按科研关注词自动筛选。微信晨报是否包含手动订阅，可在「订阅设置 → 文献工具」调整。</p>
-  </div>`;
-}
-
 function openWxFinder(link = "") {
-  show("添加公众号", wxFinder(), "WECHAT");
-  const panel = modal.querySelector(".wx-finder");
-  mountWxFinder(panel, link);
-  panel.querySelector(".wx-query").focus();
-}
-
-const wxProvider = (feed) => db.wechat.providers?.[feed] ||
-  (feed.endsWith("-index") ? "公开索引 · 部分收录" : feed.startsWith("rss-") ? "RSS" : "");
-
-function wxResult([feed, name]) {
-  const builtin = db.wechat.builtins?.[feed];
-  const provider = wxProvider(feed);
-  const followed = db.wechat.subscriptions.some((row) => row.feed === feed);
-  const state = builtin ? (builtin.active ? "已内置" : "内置未启用") : followed ? "已订阅" : "";
-  return `<div class="wx-result between">
-    <div><strong>${esc(name)}</strong>${provider ? tag(provider) : ""}</div>
-    ${state ? tag(state, builtin && !builtin.active ? "" : "ok") :
-      `<button type="button" class="btn primary" data-wx-follow="${esc(feed)}" aria-label="订阅${esc(name)}">订阅</button>`}
-  </div>`;
-}
-
-function mountWxFinder(panel, initial = "") {
-  const field = panel.querySelector(".wx-query");
-  const notice = panel.querySelector(".wx-notice");
-  const results = panel.querySelector(".wx-matches");
-  const article = panel.querySelector(".wx-article");
-  const refresh = panel.querySelector("[data-wx-refresh]");
-  let request = 0, delay, resolved, subscribedRss, maxRows = 6, saving = false;
-
-  function showResults() {
-    const catalog = db.wechat.catalog;
-    const feeds = Object.keys(catalog);
-    panel.querySelector(".wx-count").textContent = feeds.some((id) => id !== "ai4mat-index")
-      ? `可搜索 ${feeds.length} 个来源` : "首次使用，请更新公开目录";
-    const query = field.value.trim();
-    const link = wxArticleLink(query);
-    if (!link && /^[\w+.-]+:\/\//.test(query)) {
-      results.innerHTML = subscribedRss ? wxResult([subscribedRss.feed, subscribedRss.name]) : wxRssOffer(query);
-      return;
-    }
-    const name = link ? resolved?.name : query;
-    if ((link && !resolved) || !query) {
-      results.replaceChildren();
-      return;
-    }
-    const rows = resolved?.feed
-      ? [[resolved.feed, name || catalog[resolved.feed]]]
-      : name ? wxMatches(name) : [];
-    const more = rows.length > maxRows
-      ? `<button type="button" class="text-link" data-wx-more>显示更多 · 剩余 ${rows.length - maxRows} 个</button>` : "";
-    const hint = link && !resolved.feed
-      ? `<p class="sub">${name ? `「${esc(name)}」未能唯一匹配` : "未识别出公众号"}。可<button type="button" class="text-link" data-wx-name>按名称搜索</button>、粘贴该号的公开 RSS/Atom 地址订阅，或仅收藏这篇文章。</p>`
-      : !rows.length ? '<p class="sub">目录里没有找到。试试简称或微信文章链接，也可粘贴该号的公开 RSS/Atom 地址订阅。</p>' : "";
-    results.innerHTML = hint + rows.slice(0, maxRows).map(wxResult).join("") + more;
-  }
-
-  function showBookmark() {
-    article.innerHTML = resolved.saved ? `<p class="sub">${esc(resolved.title)} ${tag("这篇文章已收藏", "ok")}</p>` :
-      `<div class="wx-bookmark row wrap">
-        <input aria-label="文章标题（选填）" placeholder="文章标题（选填）" maxlength="700" value="${esc(resolved.title || "")}"${resolved.doc ? " readonly" : ""}>
-        <button type="button" class="btn ghost" data-wx-bookmark>收藏这篇</button>
-      </div>`;
-  }
-
-  function search() {
-    clearTimeout(delay);
-    const current = ++request;
-    const link = field.value;
-    resolved = null;
-    subscribedRss = null;
-    maxRows = 6;
-    article.replaceChildren();
-    notice.textContent = "";
-    showResults();
-    if (!wxArticleLink(link)) return;
-    notice.textContent = "正在识别微信文章…";
-    delay = setTimeout(async () => {
-      if (!panel.isConnected) return;
-      try {
-        const info = await api("wechat/resolve", { link });
-        if (current !== request || !panel.isConnected) return;
-        resolved = info;
-        notice.textContent = "";
-        showResults();
-        showBookmark();
-      } catch (err) {
-        if (current === request) notice.textContent = err.message;
-      }
-    }, 250);
-  }
-
-  field.addEventListener("input", search);
-  panel.addEventListener("click", async (e) => {
-    const button = e.target.closest("button");
-    if (!button || button.disabled || saving) return;
-    if (button.hasAttribute("data-wx-more")) {
-      maxRows += 12;
-      showResults();
-      return;
-    }
-    if (button.hasAttribute("data-wx-name")) {
-      field.value = resolved.name || "";
-      search();
-      field.select();
-      return;
-    }
-    if (button === refresh) {
-      refresh.disabled = true;
-      refresh.textContent = "正在更新…";
-      try {
-        const { failed } = await api("wechat/catalog", {});
-        const { catalog, providers } = (await api("dashboard")).wechat;
-        Object.assign(db.wechat, { catalog, providers });
-        showResults();
-        toast(failed?.length ? `已保留 ${failed.join("、")} 的原目录` : "目录已更新");
-      } catch (err) {
-        toast(err.message);
-      } finally {
-        refresh.textContent = "更新目录";
-        refresh.disabled = false;
-      }
-      return;
-    }
-
-    const feed = button.dataset.wxFollow;
-    const rss = button.hasAttribute("data-wx-rss");
-    if (!feed && !rss && !button.hasAttribute("data-wx-bookmark")) return;
-    saving = true;
-    notice.textContent = "";
-    const label = button.textContent;
-    button.disabled = true;
-    field.readOnly = true;
-    button.textContent = feed || rss ? "订阅中…" : "收藏中…";
-    try {
-      let message;
-      if (feed || rss) {
-        const r = rss
-          ? await api("wechat/rss", { url: field.value.trim() })
-          : await api("wechat/follow", { feed, topic: "paper" });
-        if (rss) subscribedRss = r;
-        message = r.error ? "已订阅，同步失败：" + r.error
-          : `已订阅，已同步 ${r.count} 篇${r.matched == null ? "" : "，符合兴趣 " + r.matched + " 篇"}`;
-      } else {
-        const title = article.querySelector("input").value.trim();
-        await api("wechat/bookmark", { link: resolved.url, title });
-        if (!resolved.doc) resolved.title = title;
-        resolved.saved = true;
-        showBookmark();
-        message = "已加入文献库的「收藏」";
-      }
-      try {
-        await reload();
-        if (panel.isConnected) showResults();
-      } catch {
-        message += "。未能刷新列表，请稍后刷新";
-      }
-      toast(message);
-    } catch (err) {
-      notice.textContent = err.message;
-    } finally {
-      button.disabled = false;
-      saving = false;
-      field.readOnly = false;
-      button.textContent = label;
-    }
-  });
-  field.value = initial;
-  search();
+  const form = modal.querySelector("#submit");
+  const edited = form && Array.from(form.querySelectorAll("input, textarea")).some((field) =>
+    field.type === "checkbox" ? field.checked : field.value.trim());
+  if (edited && !confirm("切换到添加公众号会清空当前未保存的收录内容，继续吗？")) return;
+  show("添加公众号", wxFinder());
+  modal.querySelector("#dialogTitle").insertAdjacentHTML("afterbegin", icon("wechat"));
+  mountWxFinder(modal.querySelector(".wx-finder"), link, { wechat: () => db.wechat, api, reload, toast });
 }
 
 function wxChoices(q = "") {
-  const entries = wxMatches(q);
+  const entries = wxMatches(q, db.wechat, personalMode);
   return entries.length
     ? entries
         .map(
@@ -2449,8 +2517,7 @@ function wechatPage() {
   const modes = { all: "符合兴趣", history: "全部推文", hidden: "已过滤" };
   const source = subscriptions.find((x) => x.feed === feedMode)?.name;
   return `<section class="stack settings">
-  ${personalMode ? `${heading("公众号", "", "", "WECHAT")}
-  <div class="sheet stack"><h2>添加公众号</h2>${wxFinder()}</div>` :
+  ${personalMode ? heading("公众号", "管理订阅，按研究方向筛选推文。", btn("wxQuick", "添加公众号", "plus", "btn primary")) :
   `${heading("公众号", db.wechat.wechrss?.enabled ? "扫码登录微信读书后粘贴文章链接，或从下方公开目录选择。" : "从公开目录选择公众号并设置板块。", btn("wxCatalog", "更新目录", "sync", "btn ghost"), "WECHAT")}
   ${wechrssForm()}
   <div class="sheet stack">
@@ -2458,7 +2525,7 @@ function wechatPage() {
     ${
       count
         ? `<form id="wxAdd" class="stack">
-      <label>搜索目录<input id="wxQuery" type="search" placeholder="输入名称，如 AI4Mat前沿、材料、物理" autocomplete="off"></label>
+      <label>搜索目录<input id="wxQuery" type="search" placeholder="输入公众号名称" autocomplete="off"></label>
       <div id="wxHint" class="hint" hidden></div>
       <div class="wx-picker"><label>匹配的公众号<select name="feed" id="wxFeed" required><option value="">请选择公众号</option>${wxChoices()}</select></label>
       <label>纳入板块<select name="topic">${topicList()
@@ -2469,28 +2536,31 @@ function wechatPage() {
     }
     <p class="fine">每个公众号每次最多同步最新 10 篇，历史文章和收藏保留。个人晨报仍按板块、关键词、来源和条数筛选。</p>
   </div>`}
-  <div class="sheet">
+  ${personalMode ? '<section class="sheet wr-panel between wrap" aria-label="微信读书"><span class="fine" role="status">正在读取微信读书登录状态…</span></section>' : ""}
+  <div class="sheet wx-subscriptions">
     <div class="sheet-head between wrap"><h2>我的订阅 · ${subscriptions.length}</h2>${btn("go:prefs", "设置晨报筛选", "arrow", "text-link")}</div>
     ${
       subscriptions
         .map(
           (
             x,
-          ) => `<div class="source between wrap"><div>${btn("wxView:" + x.feed, x.name, "", "text-link")}　${personalMode && wxProvider(x.feed) ? tag(wxProvider(x.feed)) : rubric(x.topic)}
+          ) => `<div class="source between wrap"><div>${btn("wxView:" + x.feed, x.name, "", "text-link")}　${personalMode && wxProvider(x.feed, db.wechat) ? tag(wxProvider(x.feed, db.wechat)) : rubric(x.topic)}
        <p class="fine">${x.feed.startsWith("wechrss-") ? "WechRss · " : !personalMode && x.feed === "ai4mat-index" ? "转载索引 · 收录不完整，按转载日期排序 · " : ""}${x.success ? date(x.success) + " 同步 · " + x.count + " 篇" : "尚未同步"} ${esc(x.error || "")}</p></div>
        <div class="row wrap">${btn("wxSync:" + x.feed, "同步", "sync", "btn ghost")}${btn("wxRemove:" + x.feed, "取消订阅", "", "text-link")}</div></div>`,
         )
-        .join("") || (personalMode ? '<p class="sub">还没有手动订阅的公众号。下方也会显示内置公开账号的文章。</p>' : '<p class="sub">还没有个人订阅。下方也会显示课题组内置的公众号文章。</p>')
+        .join("") || (personalMode ? '<p class="sub">还没有手动订阅的公众号。点击「添加公众号」选择你想关注的账号。</p>' : '<p class="sub">还没有个人订阅。下方也会显示课题组内置的公众号文章。</p>')
     }
+    ${personalMode ? wechatHelp() : ""}
   </div>
   <div id="wxPosts" class="sheet stack">
     ${personalMode ? `<div class="between wrap"><h2>${esc(modes[feedMode] || source || "推文")} · ${posts.length}</h2>
     <div class="topic-tabs" role="group" aria-label="推文筛选">${Object.entries(modes).map(([key, label]) =>
       `<button type="button" class="topic-tab ${key === feedMode ? "active" : ""}" data-act="wxView:${key}" aria-pressed="${key === feedMode}">${label}</button>`
     ).join("")}</div></div>
+    <div class="wx-post-info between wrap">
     <p class="fine">${showHidden ? "这里保留自动过滤的广告和手动隐藏的推文，可逐篇恢复。" :
       feedMode === "all" ? "根据标题和公开摘录匹配论文关注词，并沿用必含词、排除词和来源设置。" :
-      "这里也会显示未匹配兴趣的文章。广告和手动隐藏的文章可在「已过滤」中查看。"}</p>`
+      "这里也会显示未匹配兴趣的文章。广告和手动隐藏的文章可在「已过滤」中查看。"}</p>${btn("postHistory", "管理推文反馈", "log", "text-link")}</div>`
     : `<div class="between wrap"><h2>${showHidden ? "已过滤" : showHistory ? "历史文章" : esc(source || "最近更新")} · ${posts.length}</h2>
     <div class="row wrap">${btn("wxView:all", "最近更新", "", "text-link")}${btn("wxView:history", "历史文章", "", "text-link")}${btn("wxView:hidden", "已过滤 " + hidden.length, "", "text-link")}</div></div>
     <p class="fine">根据标题过滤推广、课程、招聘和会议广告。可手动标记漏掉的广告或恢复误判，操作仅影响自己。</p>`}
@@ -2602,7 +2672,7 @@ function websearchPanel() {
       </div>
       <div class="fields">
         <label>检索近几天<input name="days" type="number" min="1" max="14" value="${cfg.days || 3}"></label>
-        <label class="wide">中英双语检索词（每行一条，最多 6 条）<textarea class="profile-textarea" name="queries" rows="4" placeholder="${esc((cfg.defaultQueries || []).join("\n"))}">${esc((cfg.queries || []).join("\n"))}</textarea></label>
+        <label class="wide">中英双语检索词（每行一条，最多 6 条）<textarea class="profile-textarea" name="queries" rows="4" placeholder="${esc((cfg.defaultQueries || []).join("\n") || "填写要发送给搜索服务的检索词")}">${esc((cfg.queries || []).join("\n"))}</textarea></label>
       </div>
       <label class="check-row"><input name="enabled" type="checkbox" ${cfg.enabled && (!personalMode || activeNames.length) ? "checked" : ""}><span>在每日智能精筛前自动执行联网搜索</span></label>
       <div class="row wrap">
@@ -2623,6 +2693,7 @@ const researchPresets = [
 ];
 
 function presetButtons(action) {
+  if (db.modules.topic_search) return "";
   const label = action === "preset" ? "追加关注词" : "填写归类词";
   return `<div class="row wrap" role="group" aria-label="${label}"><span class="fine">${label}</span>
     ${researchPresets.map(([name], i) => btn(action + ":" + i, name, "", "pick-btn")).join("")}</div>`;
@@ -2657,7 +2728,7 @@ function projectEditor(id) {
   const project = db.projects.find((p) => p.id === id);
   show(project ? "编辑科研项目" : "新建科研项目", `<form id="projectForm" class="stack" data-id="${id}">
     ${project ? "" : presetButtons("projectPreset")}
-    <label>项目名称<input name="name" required maxlength="40" value="${esc(project?.name)}" placeholder="例如 Si-on-SiC 界面热输运"></label>
+    <label>项目名称<input name="name" required maxlength="40" value="${esc(project?.name)}" placeholder="填写你的课题名称"></label>
     <label>归类关键词<textarea name="terms" rows="4" placeholder="用逗号或换行分隔，留空仅手动归类">${esc(project?.terms.join("，"))}</textarea></label>
     <p class="fine">最多 24 个词，每词不超过 60 字。已收录的中英文同义词合计一次。论文归入命中词最多的项目，并列或无匹配时留在未分组。手动指定优先，订阅词保持原样。</p>
     <div class="modal-foot between wrap">
@@ -2707,7 +2778,7 @@ function learningChanges(changes) {
   const rank = (n) => n == null ? "未入选" : "第 " + n + " 名";
   return `<section class="reading-tool">
     <h3>推荐排序预览</h3>
-    <p class="fine">按已保存的订阅规则比较当前与预览名次，未调用 AI。主题匹配加 2 分，作者和期刊各加 1 分，合计最多 3 分。</p>
+    <p class="fine">按已保存的订阅规则比较当前与预览名次，未调用 AI。主题匹配加 2 分，作者和期刊各加 1 分，合计最多 3 分。多项目共用时，项目依据薄弱的论文最多加 0.5 分。</p>
     ${changes.length ? `<div class="compact-list">${changes.map((o) => `<div class="compact">
       <div class="row wrap">${tag(rank(o.before) + " → " + rank(o.after), o.after && (!o.before || o.after < o.before) ? "ok" : "")}
         ${o.bonus ? `<small>+${esc(o.bonus)}　${o.reasons.map(esc).join(" · ")}</small>` : ""}
@@ -2839,184 +2910,14 @@ function learningDialog() {
   update("init");
 }
 
-function readingToolsForm(notes, returnId) {
-  const vaults = notes.vaults?.length ? notes.vaults : notes.suggestedFolder ? [notes.suggestedFolder] : [];
-  return `<section class="reading-tool">
-    <h3>Obsidian 文献笔记</h3>
-    <p class="fine">选仓库根目录会使用其下的「研讯文献」，首次存笔记时创建。也可选已有专用目录。仅在该目录检查 Markdown 笔记，已有笔记保留原文。</p>
-    ${vaults.length ? `<label class="vault-choice">已登记的仓库
-      <select id="notesVault"><option value="">选择仓库，填入下方路径</option>
-        ${vaults.map((path) => `<option value="${esc(path)}">${esc(path)}</option>`).join("")}
-      </select></label>` : ""}
-    <div class="path-picker">
-      <input id="notesFolder" value="${esc(notes.folder)}" aria-label="笔记目录" autocomplete="off" placeholder="粘贴绝对路径，留空保存可关闭">
-      ${btn("readingPick", "选择目录", "", "btn ghost")}
-    </div>
-    <div class="row wrap">${btn("readingFolderSave", "保存目录", "", "btn primary")}
-      <span class="fine" id="notesFeedback" role="status">${notes.configured ? "当前目录　" + esc(notes.folder) : "未启用 · 保存后生效"}</span>
-    </div>
-  </section>
-  <section class="reading-tool">
-    <div class="between wrap"><h3>微信推送 · Server酱 Turbo</h3><span id="mobileState"></span></div>
-    <p class="fine">在 Server酱 Turbo 绑定微信后填入 SendKey，安卓和 iPhone 均可接收。密钥仅在本机受保护保存。</p>
-    <input id="mobileKey" type="password" aria-label="Server酱 SendKey" autocomplete="off" spellcheck="false">
-    <label>晨报内容
-      <select id="mobileFormat" aria-describedby="mobileFormatHint">
-        <option value="links">原题与链接</option>
-        <option value="digest">本地导读</option>
-        <option value="deepseek">中文科研导读（DeepSeek 账号）</option>
-        <option value="review">中文导读（已配置的模型 API）</option>
-      </select>
-    </label>
-    <p class="fine" id="mobileFormatHint" aria-live="polite"></p>
-    <label class="check-row"><input id="mobileEnabled" type="checkbox"><span>自动推送新生成的当日晨报和当天补报</span></label>
-    <label class="check-row"><input id="mobileWechatPosts" type="checkbox" aria-describedby="mobileWechatHint"><span>随微信晨报附上公众号精选</span></label>
-    <label class="check-row wechat-subscriptions"><input id="mobileWechatSubscriptions" type="checkbox" aria-describedby="mobileWechatHint mobileWechatPrivacy" disabled><span>包含我订阅的公众号</span></label>
-    <p class="fine" id="mobileWechatHint">需同时开启「论文筛选与来源 → 公众号精选」。只选近 7 天有明确日期、符合科研兴趣的公开推文。内置和手动订阅每天合计最多 2 篇，不足不凑数。</p>
-    <p class="fine" id="mobileWechatPrivacy">随论文仅发送公众号名、标题、日期和微信原文链接，不发 RSS 地址或个人收藏摘录。推文不送模型，取消订阅后不再入选。</p>
-    <p class="fine">请保持研讯运行。连接失败且尚未提交时自动重试，也可手动推送。已提交或结果未知时当天不再重发。测试消息仅验证微信通道。</p>
-    <div class="row wrap">
-      ${btn("mobileSave", "保存推送设置", "", "btn primary")}
-      ${btn("mobileTest", "发送测试消息", "", "btn ghost")}
-      ${btn("mobileToday", "推送今日", "", "btn ghost")}
-      ${btn("mobileClear", "清除密钥", "", "text-link")}
-    </div>
-    <p class="fine" id="mobileLast"></p>
-    <p class="fine" id="mobileModel"></p>
-    <p class="fine" id="mobileFeedback" role="status"></p>
-  </section>
-  ${returnId ? `<div class="modal-foot">${btn("detail:" + Number(returnId), "返回文献详情", "", "text-link")}</div>` : ""}`;
-}
-
-function readingSettings(returnId) {
-  show("文献工具", '<div id="readingTools" class="stack"><p class="sub">正在读取本机设置…</p></div>', "READING TOOLS");
-  const panel = $("#readingTools");
-  const active = () => modal.open && panel.isConnected;
-  const formatHints = {
-    links: "论文仅展示原题和原文链接。",
-    digest: "前 2 篇优先展示，其余列入速览。本机整理作者、期刊、主题和公开摘要的原文摘录，不调用模型。没有摘要时只列题录。",
-    deepseek: "使用本机已登录的 DeepSeek Harness 和 Node.js。每期最多将 5 篇公开论文的题名、摘要和按关注词概括的研究方向发给 DeepSeek Flash，会消耗账号额度。桌面和微信共用中文译题、主要研究、摘要译文、创新点和参考价值。无摘要只译题，模型不可用时改用本地导读。",
-    review: (db.llm?.configured ? "" : "暂未配置模型，可在「订阅设置 → 模型解读与联网搜索」中设置。") +
-      "每期最多将 5 篇公开论文的题名和摘要发给已配置的模型，可能产生费用。中文导读会随晨报发送到微信。此选项不发送研究方向，模型不可用时改用本地导读。",
-  };
-  let mobile;
-
-  function syncWechatOptions() {
-    const subscriptions = $("#mobileWechatSubscriptions");
-    subscriptions.disabled = !$("#mobileWechatPosts").checked;
-    if (subscriptions.disabled) subscriptions.checked = false;
-  }
-
-  function renderMobile(value) {
-    const { configured, enabled, last, dailyStatus, modelStatus } = value;
-    const wechatPosts = !!(configured && value.wechatPosts);
-    mobile = { ...value, format: configured ? value.format || "links" : "digest",
-      wechatPosts, wechatSubscriptions: wechatPosts && !!value.wechatSubscriptions };
-    $("#mobileState").innerHTML = enabled ? tag("自动推送已开启", "ok") : tag(configured ? "已配置 · 自动推送关闭" : "未配置");
-    $("#mobileKey").value = "";
-    $("#mobileKey").placeholder = configured ? "密钥已保存，留空保持不变" : "粘贴 SendKey";
-    $("#mobileFormat").value = mobile.format;
-    $("#mobileFormatHint").textContent = formatHints[mobile.format];
-    $("#mobileEnabled").checked = enabled;
-    $("#mobileWechatPosts").checked = mobile.wechatPosts;
-    $("#mobileWechatSubscriptions").checked = mobile.wechatSubscriptions;
-    syncWechatOptions();
-    $('[data-act="mobileTest"]').disabled = !configured;
-    $('[data-act="mobileToday"]').disabled = !configured || !enabled;
-    $('[data-act="mobileClear"]').hidden = !configured;
-    const status = dailyStatus || last;
-    $("#mobileLast").textContent = status ? [status.date, status.message].filter(Boolean).join(" · ") : "";
-    $("#mobileLast").classList.toggle("tool-error", ["rejected", "uncertain"].includes(status?.state));
-    $("#mobileModel").textContent = modelStatus || "";
-  }
-
-  function fillPath(folder) {
-    $("#notesFolder").value = folder;
-    $("#notesFeedback").textContent = "路径已填入，请保存目录";
-  }
-
-  async function update(action) {
-    if (panel.hasAttribute("aria-busy")) return;
-    const isMobile = action.startsWith("mobile");
-    const feedback = $(isMobile ? "#mobileFeedback" : "#notesFeedback");
-    const sendkey = $("#mobileKey").value.trim();
-    const enabled = $("#mobileEnabled").checked;
-    const wechatPosts = $("#mobileWechatPosts").checked;
-    const wechatSubscriptions = wechatPosts && $("#mobileWechatSubscriptions").checked;
-    const format = $("#mobileFormat").value;
-    const manual = action === "mobileTest" || action === "mobileToday";
-    feedback.classList.remove("tool-error");
-    if (manual && (sendkey || enabled !== mobile.enabled || format !== mobile.format ||
-        wechatPosts !== mobile.wechatPosts || wechatSubscriptions !== mobile.wechatSubscriptions)) {
-      feedback.textContent = "请先保存推送设置，再发送消息";
-      return;
-    }
-    if (action === "mobileSave") {
-      const changes = [];
-      if (["review", "deepseek"].includes(format) && mobile.format !== format)
-        changes.push("确认启用微信晨报的中文导读？\n" + formatHints[format]);
-      if (wechatSubscriptions && !mobile.wechatSubscriptions)
-        changes.push("确认微信晨报包含当前和今后手动订阅的公众号？\n" + $("#mobileWechatPrivacy").textContent);
-      if (changes.length && !confirm(changes.join("\n\n"))) return;
-    }
-    if (manual && !confirm(action === "mobileTest"
-      ? "确认通过 Server酱向已绑定的微信发送一条测试消息？"
-      : `确认通过 Server酱向已绑定的微信推送今日晨报的公开论文${wechatPosts ? "及符合条件的公众号精选" : ""}${wechatSubscriptions ? "（含我订阅的公众号）" : ""}？今天将不再自动推送。`)) return;
-    if (action === "mobileClear" && !confirm("确认清除本机 SendKey 并关闭手机推送？")) return;
-    panel.setAttribute("aria-busy", "true");
-    const controls = panel.querySelectorAll("button:enabled, input:enabled, select:enabled");
-    controls.forEach((el) => { el.disabled = true; });
-    feedback.textContent = manual ? "正在发送，请稍候…" : "处理中…";
-    let updated;
-    try {
-      if (action === "readingPick") {
-        const { folder } = await api("reading/pick", {});
-        if (!active()) return;
-        if (folder) fillPath(folder);
-        else feedback.textContent = "已取消选择";
-      } else if (action === "readingFolderSave") {
-        const notes = await api("reading/notes", { folder: $("#notesFolder").value.trim() });
-        // Ignore stale results from the previous folder, even if the settings dialog closed.
-        readingCache.clear();
-        readingJobs.clear();
-        $$("[data-reading-id], #readingStatus").forEach((el) => paintReading(+(el.dataset.readingId || el.dataset.doc)));
-        if (!active()) return;
-        $("#notesFolder").value = notes.folder;
-        feedback.textContent = notes.configured ? "已保存　" + notes.folder : "已关闭笔记目录";
-      } else {
-        const routes = { mobileSave: "config", mobileClear: "clear", mobileTest: "test", mobileToday: "today" };
-        updated = await api("mobile/" + routes[action], action === "mobileSave" ? { sendkey, enabled, format, wechatPosts, wechatSubscriptions } : {});
-        if (!active()) return;
-        feedback.textContent = action === "mobileTest" ? updated.last?.message || "" :
-          manual ? "" : action === "mobileClear" ? "已清除密钥" : "推送设置已保存";
-      }
-    } catch (err) {
-      feedback.classList.add("tool-error");
-      feedback.textContent = sendkey ? err.message.replaceAll(sendkey, "••••") : err.message;
-    } finally {
-      panel.removeAttribute("aria-busy");
-      controls.forEach((el) => { el.disabled = false; });
-      if (active() && updated) renderMobile(updated);
-    }
-  }
-
-  panel.addEventListener("click", (e) => {
-    const button = e.target.closest("button[data-act]");
-    if (!button || button.dataset.act.startsWith("detail:")) return;
-    e.stopPropagation();
-    update(button.dataset.act);
-  });
-  panel.addEventListener("change", (e) => {
-    if (e.target.id === "notesVault" && e.target.value) fillPath(e.target.value);
-    if (e.target.id === "mobileFormat") $("#mobileFormatHint").textContent = formatHints[e.target.value];
-    if (e.target.id === "mobileWechatPosts") syncWechatOptions();
-  });
-  api("reading/settings").then(({ notes, mobile }) => {
-    if (!active()) return;
-    panel.innerHTML = readingToolsForm(notes, returnId);
-    renderMobile(mobile);
-  }).catch((err) => {
-    if (active()) panel.textContent = err.message;
+function initReadingTool(push, returnId) {
+  mountReadingTool($("#readingTools"), {
+    push, returnId, db, api,
+    onFolderChange() {
+      readingCache.clear();
+      readingJobs.clear();
+      $$("[data-reading-id], #readingStatus").forEach((el) => paintReading(+(el.dataset.readingId || el.dataset.doc)));
+    },
   });
 }
 
@@ -3034,30 +2935,37 @@ function settings() {
 
 function personalSettings(p) {
   const paper = p.topics.paper;
-  const tools = btn("projects", "科研项目与推荐", "", "text-link") +
-    btn("learning", "Zotero 学习", "", "text-link") + btn("readingSettings", "文献工具", "", "text-link");
-  return `${heading("订阅设置", "", tools)}
+  const tools = btn("projects", "科研项目与推荐", "group", "text-link");
+  return `${heading("论文订阅", "可以按研究方向跨期刊查找，也可以单独订阅期刊。两种方式可同时使用。", tools)}
     <div class="sheet stack subscription-main">
       <div class="between wrap">
         <label for="paperTerms">论文关注词</label>
         ${toggle("paper.enabled", "订阅论文", paper.enabled)}
       </div>
       <div class="stack" id="paperKeywords" ${paper.enabled ? "" : "hidden"}>
-        <textarea id="paperTerms" data-rule="paper.any" rows="3" aria-describedby="termHint" placeholder="例如 界面热导，TCAD，MLIP">${esc(paper.any.join("，"))}</textarea>
-        <p id="termHint" class="fine">逗号或换行分隔，命中任一词即可。留空时不限关注词。</p>
+        <textarea id="paperTerms" data-rule="paper.any" rows="3" aria-describedby="termHint" placeholder="填写研究主题，按期刊订阅时可留空">${esc(paper.any.join("，"))}</textarea>
+        <p id="termHint" class="fine">逗号或换行分隔。明确方向优先，只有宽泛词命中的论文不凑数。
+          <span id="searchNotice">${queryNotice(p)}</span></p>
         ${presetButtons("preset")}
       </div>
       <div class="row wrap subscription-time">
         <label class="row">每期论文上限<input type="number" required min="1" max="30" data-rule="paper.limit" value="${paper.limit}"></label>
         ${toggle("daily", "每日晨报", p.daily)}
         <label class="row">北京时间<input type="time" required data-rule="time" value="${p.time}"></label>
+      </div>
+      <div class="between wrap subscription-delivery">
+        <div id="paperClues" ${paper.enabled ? "" : "hidden"}>${toggle("paper.clues", "公众号精选 · 每期最多 2 篇", paper.clues)}</div>
         <span class="fine">${db.jobs ? "定时生成需保持研讯运行" : "本机定时生成未开启"}</span>
       </div>
     </div>
+    ${journalSubscriptions()}
     <div class="sheet subscription-options">
+      ${searchOptions(p)}
+      ${trackingOptions(p, db.discovery, toggle)}
       <details id="paperFilters" ${paper.enabled ? "" : "hidden"}>
-        <summary>论文筛选与来源<small>${paperSummary(paper)}</small></summary>
+        <summary>本地筛选与预印本<small>${paperSummary(paper)}</small></summary>
         ${topicFields("paper", paper, true)}
+        <p class="fine">仅筛选已采集的文献。限定来源会排除其他来源的结果，留空即可接受所有期刊。</p>
       </details>
       <details id="otherSubscriptions">
         <summary>${db.modules.weekly ? "AI 新闻与每周回顾" : "AI 新闻"}<small>${otherSummary(p)}</small></summary>
@@ -3066,7 +2974,14 @@ function personalSettings(p) {
           ${db.modules.weekly ? `<div class="fields">${weeklyFields(p)}</div>` : ""}
         </div>
       </details>
-      ${optionalServices(p)}
+      <details id="modelFilters">
+        <summary>模型筛选<small>${p.smart_curate ? "已开启" : "可选"}</small></summary>
+        <div class="stack">
+          ${toggle("smart_curate", "允许按研究方向调用模型筛选文献", Boolean(p.smart_curate))}
+          <label>研究方向与筛选准则<textarea class="profile-textarea" rows="4" maxlength="1200" data-rule="profile" placeholder="${esc(db.defaultProfile || "")}">${esc(p.profile || "")}</textarea></label>
+          <p class="fine">需在「模型与搜索」中配置模型并开启每日解读。自动筛选会把研究方向和候选论文发给模型，可能产生费用，篇数由模型决定。</p>
+        </div>
+      </details>
     </div>`;
 }
 
@@ -3075,7 +2990,6 @@ function paperSummary(paper) {
     .filter(([key]) => paper[key].length)
     .map(([key, name]) => `${name} ${paper[key].length}`);
   if (paper.preprints) limits.push("含预印本");
-  if (paper.clues) limits.push("公众号精选");
   return limits.join(" · ") || "不限期刊";
 }
 
@@ -3136,7 +3050,7 @@ function topicFields(t, q, advanced = false) {
   const fields = [
     ["must", "必须全部包含", "可留空"],
     ["exclude", "排除词 · 优先过滤", "如 广告，招聘"],
-    ["sources", "限定期刊或来源", "留空包含全部来源"],
+    ["sources", advanced ? "限定推荐来源（可选）" : "限定期刊或来源", "留空包含全部来源"],
   ];
   if (!advanced) fields.unshift(["any", "关注词 · 任一命中", t === "paper" ? "MLFF，DFT，分子动力学" : "编程，智能体"]);
   return `<div class="fields" id="${t}Fields" ${q.enabled ? "" : "hidden"}>
@@ -3144,12 +3058,12 @@ function topicFields(t, q, advanced = false) {
       `<label>${label}${personalMode && f === "any"
         ? `<textarea data-rule="${t}.${f}" placeholder="${ph}" rows="3">${esc(q[f].join("，"))}</textarea>`
         : `<input data-rule="${t}.${f}" placeholder="${ph}" value="${esc(q[f].join("，"))}">`}</label>`).join("")}
-    <div class="stack compact-toggles">${toggle(t + ".clues", personalMode && t === "paper" ? "公众号精选 · 每期额外最多 2 篇" : "收录公众号线索", q.clues)}${t === "paper" ? toggle(t + ".preprints", "包含预印本", q.preprints) : ""}</div>
+    <div class="stack compact-toggles">${advanced ? "" : toggle(t + ".clues", "收录公众号线索", q.clues)}${t === "paper" ? toggle(t + ".preprints", "包含预印本", q.preprints) : ""}</div>
     ${advanced ? "" : `<label>每期最多条数<input type="number" required min="1" max="30" data-rule="${t}.limit" value="${q.limit}"></label>`}
-    <div class="source-picks wide">${db.sources.filter((v) => v.topic === t).map((v) => {
+    ${advanced ? "" : `<div class="source-picks wide">${db.sources.filter((v) => v.topic === t).map((v) => {
       const on = q.sources.includes(v.name);
       return `<button type="button" data-act="source:${esc(v.code)}" aria-pressed="${on}" class="pick-btn${on ? " active" : ""}">${on ? "✓ " : "+ "}${esc(v.name)}</button>`;
-    }).join("")}</div>
+    }).join("")}</div>`}
   </div>`;
 }
 
@@ -3163,21 +3077,13 @@ function showSourcePicks(t) {
   }
 }
 
-function optionalServices(p) {
-  const configured = [];
-  if (db.llm?.configured) configured.push("模型已配置");
-  if (db.websearch?.configured) configured.push("搜索已配置");
-  return `<details class="personal-services" ${$("#page .personal-services")?.open ? "open" : ""}>
-      <summary>模型解读与联网搜索<small>${configured.join(" · ") || "可选服务"}</small></summary>
-      <div class="stack">
-        <p class="hint">关键词筛选、收藏和周报无需 API Key。以下服务单独保存，启用后会向相应服务商发送检索词或论文内容。</p>
-        ${llmPanel()}
-        ${toggle("smart_curate", "允许按研究方向调用模型筛选文献", Boolean(p.smart_curate))}
-        <label>研究方向与筛选准则<textarea class="profile-textarea" rows="4" maxlength="1200" data-rule="profile" placeholder="${esc(db.defaultProfile || "")}">${esc(p.profile || "")}</textarea></label>
-        <p class="fine">筛选和研究方向随「保存设置」生效。自动筛选还需在模型配置中开启每日解读。模型精筛会自行选择篇数。</p>
-        ${websearchPanel()}
-      </div>
-    </details>`;
+function optionalServices() {
+  return `<section class="stack settings personal-services">
+    ${heading("模型与搜索", "这两项服务按需配置，分别保存。启用后会向服务商发送检索词或论文内容。")}
+    <p class="fine">使用本机 DeepSeek 账号无需在这里填写密钥。新论文自动导读在「文献库」开启，晨报导读格式在「微信推送」选择。</p>
+    ${llmPanel()}
+    ${websearchPanel()}
+  </section>`;
 }
 
 function scopeSwitch() {
@@ -3267,6 +3173,40 @@ function wecomPanel() {
   </div>`;
 }
 
+function journalSubscriptions() {
+  const feeds = db.sources.filter(v => v.topic === "paper" && ["journal", "crossref", "rss"].includes(v.kind));
+  const active = feeds.filter(v => db.modules[v.code]).length;
+  return `<section class="sheet journal-subscriptions">
+    <div class="between wrap">
+      <h2>我的期刊</h2>
+      ${btn("journalSearch", "添加期刊", "plus", "btn ghost")}
+    </div>
+    <p class="fine">按刊名或 ISSN 订阅新文。添加、暂停、取消会立即生效，保留已收录的文献和阅读记录。</p>
+    ${feeds.length ? `<details id="journalList" ${feeds.length <= 3 ? "open" : ""}>
+      <summary>管理期刊 <small>已开启 ${active} / ${feeds.length} 个来源</small></summary>
+      <div class="source-list">${feeds.map(sourceRow).join("")}</div>
+    </details>` : ""}
+  </section>`;
+}
+
+function sourceRow(v) {
+  const h = db.health.find(x => x.code === v.code);
+  const custom = personalMode && v.kind === "journal";
+  const label = v.kind === "wechat" ? "公众号线索" : custom ? "Crossref · ISSN " + v.code.slice(8) : v.kind.toUpperCase();
+  return `<div class="source between">
+    <div class="source-info">
+      <strong>${esc(v.name)}</strong>
+      <small>${titles[v.topic]} · ${esc(label)} · ${!db.modules[v.code] ? "已暂停" : h?.success ? "上次成功 " + date(h.success) : "未同步"}</small>
+    </div>
+    <div class="tools">
+      ${h?.error ? tag(h.error, "warn") : h ? tag(h.count + " 条", "ok") : ""}
+      ${db.modules[v.code] ? btn("refresh:" + v.code, "更新", "sync", "icon-btn only") : ""}
+      ${toggle("switch:" + v.code, "", db.modules[v.code], "开关 " + v.name)}
+      ${custom ? btn("journalUnfollow:" + v.code.slice(8), "取消订阅", "", "text-link") : ""}
+    </div>
+  </div>`;
+}
+
 function adminPage() {
   const features = {
     paper: "专业论文",
@@ -3280,7 +3220,9 @@ function adminPage() {
     delivery: "真实投递",
   };
   return `<section class="stack settings">
-    ${personalMode ? heading("信息源", "同步已开启的来源。关闭来源会保留已收录的文献。", "", "SOURCES") : heading(
+    ${personalMode ? heading("期刊与来源", db.modules.topic_search || (db.rules.search_mode && db.rules.search_mode !== "default")
+      ? "OpenAlex 和 arXiv 跨期刊检索，没有检索词时暂停。使用 arXiv 需开启「包含预印本」。期刊独立订阅，关闭来源保留已有文献。"
+      : "控制从哪里采集论文。暂停来源会保留文献库中已有的论文。") : heading(
       "管理后台",
       db.demo ? "本机演示 · 两位虚拟成员的资料仅供体验" : "仅管理公共来源、成员访问和群推荐",
       btn("groupPrefs", "群推荐设置", "prefs", "btn ghost"),
@@ -3288,24 +3230,11 @@ function adminPage() {
     )}
     ${personalMode ? "" : wecomPanel()}
     <div class="sheet">
-      <div class="between sheet-head wrap"><h2>信息源同步</h2>${personalMode ? refreshButton(true) : btn("refresh", db.refreshing ? "同步中…" : "同步已开启来源", "sync", "btn primary")}</div>
+      <div class="between sheet-head wrap"><h2>信息源同步</h2>${personalMode ? `<div class="row wrap">${btn("journalSearch", "添加期刊", "plus", "btn ghost")}${refreshButton(true)}</div>` : btn("refresh", db.refreshing ? "同步中…" : "同步已开启来源", "sync", "btn primary")}</div>
       <div class="source-list">
         ${db.sources
           .filter((v) => !personalMode || db.modules[v.topic])
-          .map((v) => {
-            const h = db.health.find((x) => x.code === v.code);
-            return `<div class="source between">
-              <div class="source-info">
-                <strong>${esc(v.name)}</strong>
-                <small>${titles[v.topic]} · ${v.kind === "wechat" ? "公众号线索" : v.kind.toUpperCase()} · ${h?.success ? "上次成功 " + date(h.success) : "未同步"}</small>
-              </div>
-              <div class="tools">
-                ${h?.error ? tag(h.error, "warn") : h ? tag(h.count + " 条", "ok") : ""}
-                ${btn("refresh:" + v.code, "更新", "sync", "icon-btn only")}
-                ${toggle("switch:" + v.code, "", db.modules[v.code], "开关 " + v.name)}
-              </div>
-            </div>`;
-          })
+          .map(sourceRow)
           .join("")}
       </div>
     </div>
@@ -3351,6 +3280,10 @@ function relevance(o) {
   const reasons = (exploration ? `<div class="learning-match">${tag("探索推荐")} ${esc(exploration)}</div>` : "") +
     feedbackReason(o.feedback) + feedbackReason(o.semantic, "语义推荐") + feedbackReason(o.adaptive, "自动调权") +
     (o.learning?.length ? `<div class="learning-match">${tag("Zotero 学习", "ok")} ${o.learning.map(esc).join(" · ")}</div>` : "");
+  if (isPaper(o)) {
+    const current = displayedDaily()?.entries.find((p) => p.id === o.id);
+    return provenance(o, db.items, current?.reason, reasons);
+  }
   const basis = db.personal.find((p) => p.id === o.id)?.basis || db.rejected[o.id] || "未入选";
   return `<details class="recommendation-reasons"><summary>查看推荐依据</summary>
     <p class="fine">当前订阅 · ${esc(basis)}</p>${reasons}</details>`;
@@ -3368,10 +3301,12 @@ function detail(id, g, recheck = true) {
   if (!o) return;
   const row = !g && displayedDaily()?.entries.find((x) => x.id === o.id);
   const post = isDailyPost(o);
-  const guide = !post && row?.guide;
+  const library = view === "library" && !g && isPaper(o);
+  const guide = !post && (library ? o.libraryGuide : row?.guide);
   const title = post ? o.title : guide?.heading || o.headline || o.title;
   const content = post ? renderSummary(o.excerpt || "暂无推文摘录，请打开原文阅读。", "detail") : guideContent(guide, o);
   const moreSources = o.origins.filter((x) => x.url && x.url !== o.url);
+  const restoreTitle = !modal.open && rememberReadingFocus();
   show(
     `${o.code} · ${post ? "公众号推文" : titles[o.topic]}`,
     `<div class="detail-meta-block">
@@ -3391,7 +3326,9 @@ function detail(id, g, recheck = true) {
     </div>
     ${personalMode ? `<section class="reading-status">
       ${isPaper(o) ? `<div class="between wrap reading-actions"><strong>阅读标记</strong>${saveButton(o, true)}</div>${ratingRow(o)}` : ""}
+      ${post ? postVotes(o) : ""}
       <div id="paperRecommendation">${post && row?.reason ? `<p class="fine">本期入选依据　${esc(row.reason)}</p>` : projectAssignment(o) + relevance(o)}</div>
+      ${isPaper(o) ? relatedPapers(o, db.items, db.modules.openalex && db.rules.topics.paper.enabled) : ""}
       <div id="readingStatus" data-doc="${o.id}" aria-live="polite">${readingDetail(o)}</div>
       ${openAccessRow(o)}
     </section>` : ""}
@@ -3403,7 +3340,7 @@ function detail(id, g, recheck = true) {
     <div class="detail-prose-block">
       <div class="between wrap">
         <div class="detail-rubric">${post ? "推文摘录" : guideSource(guide) || (o.generated ? "AI 解读 · " : "") + esc(o.evidence)}${!post && o.abstract_source === "OpenAlex" ? " · OpenAlex" : ""}</div>
-        ${summaryButton(o, g)}
+        ${library && o.canTranslateLibrary ? libraryTranslateButton([o]) : summaryButton(o, g)}
       </div>
       ${content || renderSummary(o.summary || o.excerpt || "暂无摘要。请通过原文核实研究结论。", "detail")}
     </div>
@@ -3436,6 +3373,7 @@ function detail(id, g, recheck = true) {
       ${ext(o.url, "阅读原文", o)}
     </div>`,
   );
+  if (restoreTitle) modal.addEventListener("close", restoreTitle, { once: true });
   if (personalMode) {
     if ($("#paperAccess")) bindPaperAccess(o);
     if (recheck) checkReading([o.id]);
@@ -3717,7 +3655,10 @@ function importDialog() {
 function submitDialog() {
   show(
     "收录内容",
-    `<form id="submit" class="stack">
+    `${personalMode && db.wechat ? `<div class="wx-collect between wrap">
+      <span>想持续关注一个公众号？</span>${btn("wxQuick", "添加公众号", "wechat", "btn ghost")}
+    </div>` : ""}
+    <form id="submit" class="stack">
       <label>所属板块<select name="topic">${topicList()
         .map((t) => `<option value="${t}">${titles[t]}</option>`)
         .join("")}</select></label>
@@ -3810,6 +3751,151 @@ matchMedia("(max-width: 860px)").addEventListener("change", () => {
 let archivedDaily = null;
 let guideTimer;
 const guideRequests = new Set();
+let libraryRequests = [];
+let autoGuideTimer;
+
+function autoGuideStatus(state) {
+  if (!state.enabled) return "";
+  if (state.running) return "生成中";
+  if (state.pending) return `${state.pending} 篇待处理`;
+  return state.failed ? `${state.failed} 篇未完成` : "";
+}
+
+function autoGuideControl() {
+  const state = db.autoGuides;
+  return `<div class="library-automation">
+    <label class="toggle" title="使用本机 DeepSeek 为新入库的相关公开论文生成中文导读，按量计费">
+      <input id="autoGuides" type="checkbox" role="switch" ${checked(state.enabled)} aria-describedby="autoGuideStatus">
+      <span>自动导读</span>
+    </label>
+    <small id="autoGuideStatus" role="status">${autoGuideStatus(state)}</small>
+  </div>`;
+}
+
+async function setAutoGuides(control) {
+  const enabled = control.checked;
+  if (busy || (enabled && !confirm("开启自动中文导读？\n\n仅处理今后新入库且符合科研兴趣的公开论文。已有译文会直接复用，私人资料、公众号推文和标为不感兴趣的论文不会发送。\n\n仅将公开标题和可用摘要发送至本机已登录的 DeepSeek 账号，按量计费。可随时关闭，不影响晨报或已有译文。"))) {
+    control.checked = !enabled;
+    return;
+  }
+  busy = control.disabled = true;
+  clearTimeout(autoGuideTimer);
+  try {
+    db.autoGuides = await api("library/auto", { enabled });
+    toast(db.autoGuides.enabled ? "已开启新入库论文自动导读" : "已关闭自动导读，晨报和已有译文不受影响");
+  } catch (err) {
+    toast(err.message);
+  } finally {
+    busy = control.disabled = false;
+    if ($("#autoGuides")) {
+      $("#autoGuides").checked = db.autoGuides.enabled;
+      $("#autoGuideStatus").textContent = autoGuideStatus(db.autoGuides);
+      followLibraryGuides();
+    }
+  }
+}
+
+// A completed batch may arrive while the reader is halfway through an expanded abstract.
+function followLibraryGuides(entering = false) {
+  clearTimeout(autoGuideTimer);
+  const state = db.autoGuides;
+  if (view !== "library" || !state || (!entering && !state.enabled)) return;
+  const delay = entering ? 250 : (state.running || state.pending ? 8000 : 60000);
+  autoGuideTimer = setTimeout(async () => {
+    const paused = () => document.hidden || modal.open || busy || libraryRequests.length ||
+      document.activeElement === $("#search") || db.refreshing || $(".drawer.open");
+    if (view !== "library" || state !== db.autoGuides) return;
+    if (paused()) return followLibraryGuides();
+    try {
+      const next = await api("library/auto");
+      if (view !== "library" || state !== db.autoGuides) return;
+      if (next.revision !== state.revision) {
+        const latest = await api("dashboard");
+        if (view !== "library" || state !== db.autoGuides) return;
+        if (paused()) return followLibraryGuides();
+        const rows = $$("#page [data-library-doc]");
+        const anchor = rows.find((row) => row.getBoundingClientRect().bottom > 120);
+        const top = anchor?.getBoundingClientRect().top;
+        const opened = rows.filter((row) => row.querySelector(".entry-guide[open]"))
+          .map((row) => [row.dataset.libraryDoc, Array.from(row.querySelectorAll("details"), (el) => el.open)]);
+        db = latest;
+        page();
+        for (const [id, flags] of opened) {
+          $$(`#page [data-library-doc="${id}"] details`).forEach((el, i) => { el.open = flags[i]; });
+        }
+        const target = anchor && $(`#page [data-library-doc="${anchor.dataset.libraryDoc}"]`);
+        if (target) window.scrollBy(0, target.getBoundingClientRect().top - top);
+        return;
+      }
+      db.autoGuides = next;
+      $("#autoGuideStatus").textContent = autoGuideStatus(next);
+    } catch {
+      // Keep the last local guide visible while the desktop server recovers.
+    }
+    followLibraryGuides();
+  }, delay);
+}
+
+function libraryTranslateButton(items, batch = false) {
+  const docs = items.filter((x) => isPaper(x) && x.canTranslateLibrary).slice(0, 5).map((x) => x.id);
+  if (!docs.length) return "";
+  const pending = libraryRequests.length;
+  const label = batch
+    ? pending ? `正在生成 ${pending} 篇导读…` : `生成中文导读 · ${docs.length} 篇`
+    : libraryRequests.includes(docs[0]) ? "正在生成…" : items[0].libraryGuide ? "补全中文导读" : "生成中文导读";
+  return `<button type="button" class="${batch ? "btn ghost library-batch" : "text-link"}"
+    data-act="translateLibrary" data-docs="${docs.join(",")}" ${pending ? "disabled" : ""}>${label}</button>`;
+}
+
+function refreshGuideButtons() {
+  for (const button of $$('[data-act="translateLibrary"]')) {
+    const batch = button.classList.contains("library-batch");
+    const items = batch
+      ? $$("#page [data-library-doc]").map((row) => get(row.dataset.libraryDoc))
+      : [get(button.dataset.docs)];
+    button.outerHTML = libraryTranslateButton(items, batch);
+  }
+}
+
+async function translateLibrary(button) {
+  if (libraryRequests.length || view !== "library") return;
+  const docs = button.dataset.docs.split(",").map(Number);
+  if (!docs.every((id) => get(id)?.canTranslateLibrary)) return;
+  const codes = docs.map((id) => get(id).code).join("、");
+  if (!confirm(`为 ${docs.length} 篇论文生成中文导读？\n${codes}\n\n仅将公开标题和可用摘要发送给本机已登录的 DeepSeek 账号，按量计费。缺少摘要时只翻译题名。不会下载全文或推送微信。`)) return;
+  libraryRequests = docs;
+  refreshGuideButtons();
+  let result;
+  try {
+    result = await api("library/translate", { docs });
+    const rows = $$("#page [data-library-doc]");
+    const anchor = rows.find((row) => row.getBoundingClientRect().bottom > 0);
+    const top = anchor?.getBoundingClientRect().top;
+    for (const id of docs) {
+      const item = get(id);
+      if (!item?.canTranslateLibrary) continue;
+      item.libraryGuide = result.guides[id] || item.libraryGuide;
+      item.canTranslateLibrary = result.remaining.includes(id);
+      const row = $(`#page [data-library-doc="${id}"]`);
+      if (row) row.outerHTML = entry(item);
+    }
+    if (anchor && top < 0) {
+      const next = $(`#page [data-library-doc="${anchor.dataset.libraryDoc}"]`);
+      window.scrollBy(0, next.getBoundingClientRect().top - top);
+    }
+    const openDoc = Number($("#readingStatus")?.dataset.doc);
+    if (modal.open && view === "library" && docs.includes(openDoc)) {
+      const scroll = modal.scrollTop;
+      detail(openDoc, false, false);
+      modal.scrollTop = scroll;
+    }
+  } finally {
+    libraryRequests = [];
+    refreshGuideButtons();
+  }
+  const incomplete = docs.filter((id) => !result.guides[id] || result.remaining.includes(id)).length;
+  toast(incomplete ? `已保留可用译文，${incomplete} 篇未完整生成或题录已变更` : `已更新 ${docs.length} 篇中文导读`);
+}
 
 function displayedDaily() {
   if (!personalMode || term) return null;
@@ -3830,11 +3916,20 @@ function guideControl(issue) {
 }
 
 // Only update the edition that started the request. The reader can switch dates meanwhile.
-function applyDailyGuide(issue) {
+async function applyDailyGuide(issue) {
   const day = issue.period;
   if (db.today?.period === day) db.today = issue;
   if (activeEdition?.period === day) activeEdition = issue;
   if (archivedDaily?.period === day) archivedDaily = issue;
+  // Only the server can match archived translations to current public evidence.
+  if (!issue.guidePending && issue.entries.some((x) => x.guide)) {
+    const previous = db;
+    const latest = await api("dashboard");
+    if (db === previous) {
+      db.items = latest.items;
+      if (view === "library") page();
+    }
+  }
   if (displayedDaily()?.period !== day) return;
   if (view === "home" && $("#page")) page();
   if (view === "log" && $("#dailyArchive")) return openIssue("issue:mine:daily:" + day, issue);
@@ -3988,6 +4083,7 @@ async function markPaper(o, action, button, rating) {
     path += "?clear_rating=" + o.rating;
   }
   const inDialog = modal.contains(button);
+  const restoreTitle = !inDialog && rememberReadingFocus();
   const inDetail = button.closest(".reading-status");
   const access = $("#paperAccess");
   const scroll = modal.scrollTop;
@@ -4016,7 +4112,8 @@ async function markPaper(o, action, button, rating) {
     const target = action === "rating" ? `rating:${id}:${rating || 1}` : `${next}:${id}`;
     const focus = container.querySelector(`[data-act="${target}"]`) ||
       container.querySelector('.reading-tabs [aria-pressed="true"], [data-act="restoreList"]');
-    focus?.focus({ preventScroll: true });
+    if (restoreTitle) restoreTitle();
+    else focus?.focus({ preventScroll: true });
     toast(undo ? "已取消" + markLabels[action] : {
       save: "已收藏",
       want: "已标为想读，可在详情中选择获取全文",
@@ -4032,6 +4129,99 @@ async function markPaper(o, action, button, rating) {
 
 async function act(action, el) {
   const [a, id, extra] = action.split(":");
+  if (personalMode && a === "related") {
+    const output = modal.querySelector(`[data-relations="${Number(id)}"]`);
+    if (!output || !get(id)?.canDiscover) return;
+    el.disabled = true;
+    output.textContent = "正在核对引用关系与相似论文…";
+    try {
+      const result = await api("related/" + Number(id), {});
+      if (result.ids.length) await reload();
+      if (!modal.open || !output.isConnected) return;
+      const results = relatedResults(get(id), db.items);
+      const message = result.warning || (results ? "以下为已找到的关联论文，已隐藏不感兴趣的记录。" : "暂未找到可展示的关联论文，平台收录可能不完整。");
+      output.innerHTML = `<p class="fine">${esc(message)}</p>` + results;
+      output.querySelectorAll("details").forEach((d) => d.open = true);
+    } catch (err) {
+      output.textContent = err.message;
+    } finally {
+      el.disabled = false;
+    }
+    return;
+  }
+  if (personalMode && view === "backups" && a === "backup") {
+    return backupAction(id, el, { api, show, modal, edited: draft && JSON.stringify(draft) !== JSON.stringify(pref()) });
+  }
+  if (personalMode && a === "example") {
+    const field = $("#startTerms");
+    const words = new Set([...splitTerms(field.value), ...topicExamples[id]]);
+    field.value = [...words].join("，");
+    $("#startPreview").replaceChildren();
+    field.focus();
+    return;
+  }
+  if (personalMode && a === "queryPreview") return previewQuery(id === "start");
+  if (personalMode && a === "githubSettings") return githubSettings();
+  if (personalMode && a === "githubRefresh") {
+    const previous = db.github.lastSync;
+    el.disabled = true;
+    el.querySelector("span").textContent = "同步中…";
+    try {
+      db.github = await api("github/refresh", {});
+      if (view === "github") page();
+      toast(db.github.error || (previous === db.github.lastSync ? "已读取最近同步的内容" : "GitHub 周报已更新"));
+    } finally {
+      el.disabled = false;
+      el.querySelector("span").textContent = "刷新";
+    }
+    return;
+  }
+  if (personalMode && a === "postHistory") return postHistory();
+  if (personalMode && a === "postVote") {
+    const result = await api("wechat/posts/" + id + "/vote", { vote: Number(extra) });
+    const history = modal.open && modal.querySelector(".modal-kicker")?.textContent === "WECHAT";
+    const inDetail = el.closest(".reading-status");
+    await reload();
+    if (history) postHistory();
+    else if (inDetail) detail(id, false, false);
+    else if (modal.open && get(id)) {
+      for (const node of modal.querySelectorAll('[data-post="' + id + '"]')) node.outerHTML = postVotes(get(id));
+    }
+    toast(result.vote ? "已记录，仅调整公众号推荐。可在「设置 → 公众号」中撤销。" : "已撤销推文反馈");
+    return;
+  }
+  if (personalMode && a === "journalSearch") return journalSearch();
+  if (personalMode && a === "journalUnfollow") {
+    const source = db.sources.find(v => v.kind === "journal" && v.code === "journal-" + id);
+    if (!source || !confirm(`取消订阅《${source.name}》？已收录的文献和阅读记录会保留。`)) return;
+    await api("journals/unfollow", { issn: id });
+    await reload();
+    if ($("#journalList")) $("#journalList").open = true;
+    toast("已取消期刊订阅，历史记录已保留");
+    return;
+  }
+  if (personalMode && a === "journalFollow") {
+    const original = el.innerHTML;
+    el.disabled = true;
+    el.textContent = "核对中…";
+    try {
+      const saved = await api("journals/follow", { issn: id });
+      modal.close();
+      if ($("#startTerms")?.value.trim()) {
+        // Do not erase an unfinished first-time topic setup or publish its terms.
+        db = await api("dashboard");
+        return toast("期刊已订阅，点击「保存并同步」一起更新期刊和研究方向");
+      }
+      await reload();
+      if ($("#journalList")) $("#journalList").open = true;
+      if (!db.rules.topics.paper.enabled) return toast("期刊已添加，开启「订阅论文」后将同步新文");
+      if (db.refreshing) return toast("期刊已订阅，将在下次同步时更新");
+      return await act("refresh:" + saved.code);
+    } finally {
+      el.disabled = false;
+      el.innerHTML = original;
+    }
+  }
   if (personalMode && view === "insights" && a.startsWith("insight")) return insightAction(a, id, el);
   if (a === "zoomCover") {
     if (id === "cover") {
@@ -4105,7 +4295,7 @@ async function act(action, el) {
   if (a === "llmClear") {
     if (!confirm("清除你自己的大模型 API 配置和 Key？已生成的历史解读会保留。")) return;
     await api("llm/clear", {});
-    await reload();
+    await reloadService("searchForm");
     toast("已清除个人模型 API 配置");
     return;
   }
@@ -4128,7 +4318,7 @@ async function act(action, el) {
     if (!confirm(`清除你的 ${label} API Key？`)) return;
     const q = id ? "?provider=" + encodeURIComponent(id) : "";
     await api("search/clear" + q, {});
-    await reload();
+    await reloadService("llmForm");
     toast(`已清除 ${label} 配置`);
     return;
   }
@@ -4240,6 +4430,10 @@ async function act(action, el) {
     return;
   }
   if (a === "issue" || a === "exportIssue") return openIssue(action);
+  if (personalMode && a === "translateLibrary") {
+    translateLibrary(el).catch((err) => toast(err.message));
+    return;
+  }
   if (personalMode && a === "translateDaily") {
     // Keep the rest of the reader interactive while the model is working.
     translateDaily(id, el).catch((err) => toast(err.message));
@@ -4284,7 +4478,10 @@ async function act(action, el) {
     return;
   }
   if (personalMode && a === "learning") return learningDialog();
-  if (personalMode && a === "readingSettings") return readingSettings(id);
+  if (personalMode && a === "readingSettings") {
+    show("Obsidian 文献笔记", '<div id="readingTools" class="stack">正在读取本机设置…</div>');
+    return initReadingTool(false, id);
+  }
   if (personalMode && (a === "readingCheck" || a === "readingRetry")) {
     const ids = id ? [+id] : $$("#page [data-reading-id]").slice(0, 10).map((row) => +row.dataset.readingId);
     if (!ids.length) return toast("当前筛选范围内没有可检查的文献");
@@ -4519,7 +4716,8 @@ async function act(action, el) {
     fontSizeMode = FONT_MODES[(idx + 1) % FONT_MODES.length][0];
     localStorage.setItem("lab_brief_font_size", fontSizeMode);
     document.documentElement.dataset.fontSize = fontSizeMode;
-    draw();
+    if (personalMode) el.querySelector("span").textContent = fontSizeLabel();
+    else draw();
     toast("阅读字号已切换为：" + fontSizeLabel());
     return;
   }
@@ -4615,11 +4813,8 @@ async function act(action, el) {
       );
       return;
     }
-    // Subscription saves must not clear unsaved drafts in the independent service forms.
-    const services = personalMode && $(".personal-services");
     draft = null;
     await reload();
-    if (services && view === "prefs") $(".personal-services")?.replaceWith(services);
     toast(team ? "群推荐规则已保存" : "个人订阅已保存");
     return;
   }
@@ -4627,7 +4822,7 @@ async function act(action, el) {
     if (db.refreshing) return toast("来源同步中，请稍候");
     await api("admin/refresh" + (id ? "?code=" + id : ""), {});
     db.refreshing = true;
-    page();
+    if (!personalMode || view !== "prefs") page();
     toast("已开始同步公开来源");
     if (personalMode) return followRefresh();
     const poll = async () => {
@@ -4781,6 +4976,7 @@ function updateFeedHint() {
 
 document.addEventListener("input", (e) => {
   const q = e.target;
+  if (personalMode && q.closest(".personal-services form")) q.form.dataset.edited = "true";
   if (q.id === "wxQuery") {
     $("#wxFeed").innerHTML = wxChoices(q.value);
     if ($("#wxFeed").options.length > 1)
@@ -4798,6 +4994,12 @@ document.addEventListener("input", (e) => {
     }
     searchLibrary(q.value);
   }
+  if (personalMode && q.matches("#startTerms, #startExpand, #startTopics input[name=source]")) $("#startPreview").replaceChildren();
+  if (personalMode && q.matches("#queryTerms, #paperTerms, #queryMode")) $("#queryResult")?.replaceChildren();
+  if (personalMode && q.id === "queryTerms") {
+    draft.query_terms = [...new Set(splitTerms(q.value))];
+    $("#searchNotice").textContent = queryNotice(draft);
+  }
   if (q.dataset.rule) {
     const [a, b] = q.dataset.rule.split(".");
     if (b)
@@ -4809,6 +5011,11 @@ document.addEventListener("input", (e) => {
               .map((t) => t.trim())
               .filter(Boolean);
     else draft[a] = a === "week_day" ? +q.value : q.value;
+    if (a === "search_mode") {
+      $("#queryLabel").hidden = q.value === "default";
+      $("#searchNotice").textContent = queryNotice(draft);
+      $("#searchOptions summary small").textContent = q.selectedOptions[0].text;
+    }
     if (b === "sources") showSourcePicks(a);
     if (personalMode && a === "paper") $("#paperFilters summary small").textContent = paperSummary(draft.topics.paper);
   }
@@ -4817,6 +5024,7 @@ document.addEventListener("input", (e) => {
 document.addEventListener("change", async (e) => {
   const q = e.target,
     key = q.dataset.toggle;
+  if (personalMode && q.id === "autoGuides") return setAutoGuides(q);
   if (personalMode && q.hasAttribute("data-recommendation")) {
     if (busy) {
       q.checked = !q.checked;
@@ -4942,6 +5150,7 @@ document.addEventListener("change", async (e) => {
     try {
       await api("admin/switch/" + key.split(":")[1] + "?on=" + q.checked, {});
       await reload();
+      if ($("#journalList")) $("#journalList").open = true;
     } catch (err) {
       q.checked = !q.checked;
       toast(err.message);
@@ -4951,19 +5160,33 @@ document.addEventListener("change", async (e) => {
   const [a, b] = key.split(".");
   if (b) draft.topics[a][b] = q.checked;
   else draft[a] = q.checked;
+  if (a === "track_citations" || a === "find_similar") {
+    $(".tracking-options summary small").textContent =
+      [draft.track_citations && "引文追踪", draft.find_similar && "相似论文"].filter(Boolean).join(" · ") || "仅手动";
+  }
   if (b === "enabled") {
     if (!personalMode) return page();
     $("#" + a + "Fields").hidden = !q.checked;
     if (a === "paper") {
       $("#paperKeywords").hidden = !q.checked;
       $("#paperFilters").hidden = !q.checked;
+      $("#paperClues").hidden = !q.checked;
     }
   }
   if (personalMode) {
+    if (a === "smart_curate") $("#modelFilters summary small").textContent = q.checked ? "已开启" : "可选";
     $("#otherSubscriptions summary small").textContent = otherSummary(draft);
     $("#paperFilters summary small").textContent = paperSummary(draft.topics.paper);
   }
 });
+
+const splitTerms = (text) => text.split(/[,，;；\n]/).map((v) => v.trim()).filter(Boolean);
+
+async function reloadService(otherId) {
+  const other = personalMode && document.getElementById(otherId);
+  await reload();
+  if (other?.dataset?.edited && view === "models") document.getElementById(otherId)?.replaceWith(other);
+}
 
 document.addEventListener("submit", async (e) => {
   e.preventDefault();
@@ -4972,6 +5195,52 @@ document.addEventListener("submit", async (e) => {
   if (busy) return;
   busy = true;
   try {
+    if (personalMode && form.id === "startTopics") {
+      const words = [...new Set(splitTerms(data.terms))];
+      const maxWords = data.expand ? 80 : 18;
+      if (!words.length || words.length > maxWords || words.some((t) => t.length > 80))
+        return toast(`请输入 1 到 ${maxWords} 个关注词，每词最多 80 字`);
+      const providers = new FormData(form).getAll("source");
+      if (!providers.length) return toast("请选择至少一个检索来源，或直接按期刊订阅");
+      const prefs = structuredClone(db.rules);
+      prefs.topics.paper.any = words;
+      prefs.search_mode = data.expand ? "bilingual" : "literal";
+      delete prefs.query_terms;
+      if (providers.includes("arxiv")) prefs.topics.paper.preprints = true;
+      await api("rules", { ...prefs, search_sources: providers });
+      await reload();
+      return await act("refresh");
+    }
+    if (personalMode && form.id === "githubConfig") {
+      const repos = [...new Set(splitTerms(data.repos))];
+      if (repos.length > 8) return toast("最多关注 8 个公开仓库");
+      const message = $("#githubStatus");
+      message.textContent = "正在保存…";
+      try {
+        db.github = await api("github", {
+          weekly: !!data.weekly, introductions: !!data.introductions, mobile: !!data.mobile, mode: data.mode, repos,
+        });
+        message.textContent = "已保存，正在同步公开项目…";
+        if (repos.length || data.weekly) db.github = await api("github/refresh", {});
+        if (view === "github") page();
+        if (form.isConnected) modal.close();
+        toast(db.github.error || "GitHub 订阅已保存");
+      } catch (err) {
+        message.textContent = err.message;
+      }
+      return;
+    }
+    if (personalMode && form.id === "journalQuery") {
+      const area = $("#journalResults");
+      area.textContent = "正在查询 Crossref 期刊目录…";
+      try {
+        const result = await api("journals/search", { query: data.query.trim() });
+        area.innerHTML = journalResults(result.items);
+      } catch (err) {
+        area.textContent = err.message;
+      }
+      return;
+    }
     if (personalMode && form.id === "projectForm") {
       const terms = data.terms.split(/[,，;；\n]/).map((t) => t.trim()).filter(Boolean);
       if (!data.name.trim()) return toast("请填写项目名称");
@@ -5003,7 +5272,7 @@ document.addEventListener("submit", async (e) => {
           days: +(data.days || 3),
           enabled: form.querySelector('input[name="enabled"]')?.checked ?? !personalMode,
         });
-        await reload();
+        await reloadService("llmForm");
         toast("已保存个人联网搜索配置");
       } finally {
         b.disabled = false;
@@ -5024,7 +5293,7 @@ document.addEventListener("submit", async (e) => {
           apiKey: data.apiKey || "",
           autoDaily: form.querySelector('input[name="autoDaily"]')?.checked ?? !personalMode,
         });
-        await reload();
+        await reloadService("searchForm");
         toast("已保存个人模型 API 配置");
       } finally {
         b.disabled = false;
@@ -5160,6 +5429,11 @@ document.addEventListener("keydown", (e) => {
       }
       return;
     }
+  }
+  if (personalMode) {
+    if (!busy && !dateMenuOpen && !$(".brief-popup:not([hidden])") && ["home", "library"].includes(view))
+      readingKey(e, modal);
+    return;
   }
   if (
     !modal.open &&

@@ -59,7 +59,9 @@ def _download(url):
             sock.connect(address)
             conn.sock = context.wrap_socket(sock, server_hostname=host)
             headers = {"User-Agent": "LabBrief/1.0", "Connection": "close"}
-            conn.request("GET", target.path, headers=headers)
+            # Only built-in indexes can set a query. User feeds still pass through _url().
+            path = target.path + ("?" + target.query if target.query else "")
+            conn.request("GET", path, headers=headers)
             with conn.getresponse() as response:
                 if response.status != 200:
                     raise ValueError("订阅源无法直接读取，请提供最终的公开 RSS 或 Atom 地址")
@@ -108,7 +110,7 @@ def _name_key(name):
     return "".join(name.casefold().split())
 
 
-def _check(c, feed, name="", biz=""):
+def check_subscription(c, feed, name="", biz=""):
     if not s.enabled(c, "paper"):
         raise ValueError("请先开启专业论文板块")
     for saved, title, account in c.execute(
@@ -123,11 +125,12 @@ def subscribe(url, expected=""):
     url = _url(url)
     feed = "rss-" + s.sha(url)[:32]
     with s.db() as c:
-        _check(c, feed)
+        check_subscription(c, feed)
+        builtins = wxfeeds.builtins(s.modules(c))
     name, biz, rows = _read(url)
     if expected and _name_key(expected) != _name_key(name):
         raise ValueError("订阅源的公众号名称与目录不一致，已取消添加")
-    if any(_name_key(name) == _name_key(s.SOURCES[code][0]) for code in wxfeeds.BUILTIN):
+    if any(_name_key(name) == _name_key(entry["name"]) for entry in builtins.values()):
         raise ValueError("该公众号已内置，请在信息源中管理")
     if biz:
         for key, account in wxfeeds.account_ids().items():
@@ -136,7 +139,7 @@ def subscribe(url, expected=""):
                 raise ValueError(f"目录中已有此公众号，请直接搜索「{existing}」")
     with s.db() as c:
         c.execute("BEGIN IMMEDIATE")
-        _check(c, feed, name, biz)
+        check_subscription(c, feed, name, biz)
         c.execute("""INSERT INTO personal_wx_rss(feed,url,biz) VALUES(?,?,?)
                      ON CONFLICT(feed) DO UPDATE SET biz=excluded.biz""", (feed, url, biz))
         c.execute("""INSERT INTO wx_subs(uid,feed,name,topic) VALUES(1,?,?,'paper')

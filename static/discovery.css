@@ -1,0 +1,39 @@
+.paper-trace, .trace-search, .subscription-how {
+  min-width: 0;
+  font-size: 13px;
+  line-height: 1.7;
+  color: var(--ink-2);
+  overflow-wrap: anywhere;
+}
+.paper-trace { margin-block: 9px; }
+.paper-trace > summary, .trace-group > summary, .subscription-how > summary {
+  cursor: pointer;
+  color: var(--c-paper);
+  font-weight: 600;
+}
+.paper-trace > summary {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 12px;
+}
+.paper-trace > summary::before { content: "▸"; }
+.paper-trace[open] > summary::before { content: "▾"; }
+.paper-trace > summary strong { flex-shrink: 0; font-weight: 600; }
+.paper-trace > summary span {
+  color: var(--muted);
+  font-weight: 400;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+.paper-trace[open] > summary span { display: none; }
+.trace-body { margin: 8px 0; padding: 8px 14px; border-left: 2px solid var(--c-paper-border); background: var(--surface); }
+.trace-body p { margin: 2px 0; }
+.trace-search small, .trace-group small { display: block; color: var(--muted); font-size: 12px; }
+.trace-group { margin-top: 10px; }
+.trace-group > div { padding-block: 7px; border-bottom: 1px solid var(--rule-soft); }
+.trace-group .text-link, .trace-body .text-link { max-width: 100%; white-space: normal; text-align: left; line-height: 1.6; overflow-wrap: anywhere; }
+.subscription-how ol { padding-inline-start: 1.6em; margin: 10px 0; }
+.subscription-how li { margin-bottom: 5px; }

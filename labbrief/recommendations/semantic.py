@@ -14,6 +14,49 @@ from labbrief.zotero import zotero_learning as learning
 # Only equivalent spellings may expand keywords. Keep related physical
 # quantities separate, in particular thermal conductivity, conductance and resistance.
 _ALIASES = {
+    "大语言模型": "large language models|large language model",
+    "机器学习": "machine learning",
+    "深度学习": "deep learning",
+    "强化学习": "reinforcement learning",
+    "自然语言处理": "natural language processing",
+    "计算机视觉": "computer vision",
+    "图神经网络": "graph neural networks|graph neural network",
+    "联邦学习": "federated learning",
+    "自动驾驶": "autonomous driving",
+    "量子计算": "quantum computing|quantum computation",
+    "因果推断": "causal inference",
+    "城市热岛": "urban heat island|urban heat islands",
+    "城市规划": "urban planning",
+    "城市设计": "urban design",
+    "城市生态学": "urban ecology",
+    "公共交通": "public transportation|public transport",
+    "气候变化": "climate change",
+    "空气污染": "air pollution",
+    "生物多样性": "biodiversity",
+    "遥感": "remote sensing",
+    "睡眠质量": "sleep quality",
+    "心理健康": "mental health",
+    "医学影像": "medical imaging",
+    "阿尔茨海默病": "alzheimer's disease|alzheimer disease",
+    "糖尿病": "diabetes|diabetes mellitus",
+    "公共卫生": "public health",
+    "教育公平": "educational equity",
+    "在线学习": "online learning",
+    "学习分析": "learning analytics",
+    "第二语言习得": "second language acquisition",
+    "数字人文": "digital humanities",
+    "宏观经济学": "macroeconomics",
+    "行为经济学": "behavioral economics|behavioural economics",
+    "货币政策": "monetary policy",
+    "人口老龄化": "population aging|population ageing",
+    "供应链管理": "supply chain management",
+    "可再生能源": "renewable energy",
+    "锂离子电池": "lithium ion batteries|lithium ion battery",
+    "太阳能电池": "solar cells|solar cell",
+    "星系演化": "galaxy evolution",
+    "引力波": "gravitational waves|gravitational wave",
+    "暗物质": "dark matter",
+    "系外行星": "exoplanets|exoplanet",
     "界面热导": "热边界热导|thermal boundary conductance|"
                "interfacial thermal conductance|interface thermal conductance|kapitza conductance|tbc",
     "界面热阻": "边界热阻|热边界热阻|卡皮查热阻|thermal boundary resistance|"
@@ -54,6 +97,7 @@ _ALIASES = {
 _FORMS = {group: (group.casefold(), *aliases.split("|")) for group, aliases in _ALIASES.items()}
 _CONCEPT = {word: group for group, forms in _FORMS.items() for word in forms}
 _BROAD = {"碳化硅", "二氧化硅", "绝缘体上硅", "声子", "热输运", "MOSFET", "LDMOS", "第一性原理", "interface"}
+_SUPPORT = _BROAD | learning._BROAD | feedback._BROAD
 _RELATED = (
     {"界面热导", "界面热阻", "界面热输运", "声子透射"},
     {"声子散射", "声子透射"},
@@ -73,6 +117,17 @@ def term_key(raw):
     """Count multiple spellings of a project keyword as one concept."""
     word = _normalize(raw)
     return _CONCEPT.get(word, word)
+
+
+def equivalent_forms(term):
+    """Known spellings shared by subscription matching and bilingual queries."""
+    return _FORMS.get(term_key(term), ())
+
+
+def support_terms(words):
+    """A known generic term needs context only when a more specific topic is present."""
+    broad = [word for word in words if term_key(word) in _SUPPORT]
+    return broad if len(broad) < len(words) else []
 
 
 def _abstract(obj):
@@ -99,6 +154,12 @@ def _found(word, text, context=None):
     if word == "tbc" and "thermal barrier coating" in (context or text):
         return False
     return _pattern(word).search(text) is not None
+
+
+def search_hits(item, requested):
+    """Report only literal phrases found in the returned public title or abstract."""
+    text = _normalize(item.get("title")) + "\n" + _abstract(item)
+    return [word for word in dict.fromkeys(requested) if _found(_normalize(word), text)]
 
 
 def _matches(key, text, context=None):
@@ -174,21 +235,73 @@ def post_term(word):
     return key if re.search("[一-鿿]", key) else word
 
 
+def post_feedback(posts, words):
+    """Break ties by distinct voted posts on the same topic, never by account."""
+    votes = {p["id"]: p["wxVote"] for p in posts
+             if p.get("wxVote") in (-1, 1) and not p.get("archivedFeed") and not p.get("blocked")}
+    if not votes:
+        return {}
+
+    def features(post):
+        # Keep broad subscriptions like "SiC" from penalizing every article in the feed.
+        topics = {term_key(term) for term in subscription_scores(post, words)}
+        topics.update(_concepts(_post_title(post), {}))
+        return topics - _SUPPORT
+
+    sources = defaultdict(set)
+    for post in posts:
+        if post["id"] in votes:
+            for key in features(post):
+                sources[key].add(post["id"])
+    result = {}
+    for post in posts:
+        doc = post["id"]
+        if doc in votes:
+            continue
+        related = {source for key in features(post) for source in sources.get(key, ())}
+        total = sum(votes[source] for source in related)
+        if total:
+            # Less than one description hit. Multiple aliases do not amplify a vote.
+            result[doc] = 0.5 if total > 0 else -0.5
+    return result
+
+
+def _post_title(obj):
+    """A publisher's recurring masthead alone is not evidence of the article topic."""
+    title = _normalize(obj.get("title"))
+    source = _normalize(obj.get("source"))
+    head, sep, subject = title.partition(":")
+    if sep and subject.strip() and source:
+        head = re.sub(r"(?:应用进展|研究进展|最新进展|前沿动态|每日精选|周报)$", "", head.strip())
+        if re.sub(r"[\s&和与]+", "", head) == re.sub(r"[\s&和与]+", "", source):
+            return subject.strip()
+    return title
+
+
+def _post_match(key, text, context):
+    if _matches(key, text, context) or any(_found(w, text, context) for w in _POST_TERMS.get(key, ())):
+        return True
+    # A material plus "界面" can also describe a heterojunction. Do not
+    # equate in-plane conductivity with thermal boundary conductance.
+    material, _, qualifier = key.rpartition(" ")
+    return (qualifier == "界面" and bool(material) and _matches(term_key(material), text, context)
+            and any(w in text for w in ("界面", "异质结", "heterojunction")))
+
+
 def subscription_scores(obj, terms):
     """Match published titles and text, keeping weak paper metadata literal."""
     if not terms:
         return {}
     title = _normalize(obj.get("title"))
     if obj.get("wx") and obj.get("type") == "clue":
+        title = _post_title(obj)
         excerpt = _normalize(obj.get("excerpt"))
         context = title + "\n" + excerpt
         scores = {}
         for raw in terms:
             key = term_key(raw)
             for text, score in ((title, 2), (excerpt, 1)):
-                if _matches(key, text, context) or any(
-                    _found(word, text, context) for word in _POST_TERMS.get(key, ())
-                ):
+                if _post_match(key, text, context):
                     scores[raw] = score
                     break
         return scores

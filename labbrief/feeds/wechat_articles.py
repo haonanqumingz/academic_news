@@ -7,7 +7,7 @@ import requests
 from bs4 import BeautifulSoup, ParserRejectedMarkup
 
 from labbrief import store as s
-from labbrief.feeds import sources, wx_directory, wxfeeds
+from labbrief.feeds import chip_wechat, sources, wx_directory, wxfeeds
 
 _SHARE = re.compile(
     r"""(?<![A-Za-z0-9.+_-])(?ai:https?://mp\.weixin\.qq\.com/)[^\s<>"'“”‘’，。；！？、【】（）《》]+"""
@@ -90,20 +90,30 @@ def resolve(link):
         articles = list(_articles(c))
         builtins = wxfeeds.builtins(s.modules(c))
         followed = {row["feed"]: row["name"] for row in wxfeeds.subscriptions(c, 1)}
+        ids = {**wxfeeds.account_ids(), **chip_wechat.IDS}
+        ids.update((feed, biz) for feed, biz in c.execute("SELECT feed,biz FROM personal_wx_rss")
+                   if feed in followed and biz)
     names = {**wx_directory.directory()[0], **followed, **{key: entry["name"] for key, entry in builtins.items()}}
     item = _existing(articles, url)
-    biz, name, title = _biz(url), "", item["title"] if item else ""
+    original = _biz(url)
+    biz, name, title = original, "", item["title"] if item else ""
     if not item and not biz:
         biz, name, title = _preview(url)
     feed = _feed(item) if item else ""
     if feed not in names:
-        ids = wxfeeds.account_ids()
         candidates = {key for key in names if biz and ids.get(key) == biz}
         if not candidates:
             for raw, row in articles:
                 key = _feed(row)
                 if key in names and (raw == url or (biz and key not in ids and _biz(raw) == biz)):
                     candidates.add(key)
+        # Extended RSS directories often know only the display name. If the
+        # public account ID is unknown locally, preview the canonical link once.
+        if (original and not item and not candidates and original not in ids.values()
+                and not sources._PRIVATE_TERM.search(original)):
+            page_biz, name, title = _preview(url)
+            if page_biz and page_biz != original:
+                name = title = ""
         if name and not candidates:
             candidates = {key for key in names if names[key] == name and (not biz or key not in ids)}
         feed = next(iter(candidates)) if len(candidates) == 1 else ""

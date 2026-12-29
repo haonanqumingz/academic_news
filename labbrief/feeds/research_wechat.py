@@ -1,13 +1,17 @@
-"""Partial indexes of explicitly credited WeChat posts on public research pages."""
+"""Public research pages linking to credited WeChat posts and journal issue lists."""
 
 import datetime as dt
 import re
 
 from bs4 import BeautifulSoup, ParserRejectedMarkup
 
-from labbrief.feeds import sources, wxfeeds
+from labbrief.feeds import chip_wechat, sources, wxfeeds
 
 NAMES = {"scholar-friends-index": "学术之友", "computational-materials-index": "计算材料学"}
+JOS_KEY = "jos-index"
+JOS_NAME = "半导体学报（目次）"
+JOS = "https://lab.semi.ac.cn/info/index.htm"
+INDEX_NAMES = {**NAMES, JOS_KEY: JOS_NAME, **chip_wechat.NAMES}
 ABACUS = "https://mcresearch.github.io/abacus-user-guide/news.html"
 XJTU = "https://gr.xjtu.edu.cn/pli/zh_CN/zdylm/1068311/list/index.htm"
 _COVERAGE = re.compile(r"[（(]([^()（）:：]{1,250})[:：]([^()（）:：]{1,300})[）)]")
@@ -49,16 +53,34 @@ def _xjtu(page, name):
                        url=url, date="", evidence="西安交大教师主页索引", index_url=XJTU)
 
 
+def _jos(page, name):
+    # The publisher identifies the issue but supplies no WeChat publication date.
+    for row in page.select('h2[title="JOS最新目次"] + div.con-group-item > ul.item-ul > li'):
+        links = row.find_all("a", href=True)
+        if len(links) != 1 or not (url := wxfeeds.article_link(links[0]["href"])):
+            continue
+        title = links[0].get_text(strip=True)
+        if re.fullmatch(r"半导体学报(?:\(英文\)|（英文）)20\d{2}年第[1-9]\d?期目次", title):
+            yield dict(type="clue", topic="paper", source=name, title=title, url=url,
+                       date="", evidence="半导体所官网期刊目录", index_url=JOS)
+
+
 def fetch(feed):
-    if feed not in NAMES:
+    if feed in chip_wechat.NAMES:
+        return chip_wechat.fetch(feed)
+    if feed == JOS_KEY:
+        name, indexes = JOS_NAME, ((JOS, _jos),)
+    elif feed in NAMES:
+        name, indexes = NAMES[feed], ((ABACUS, _abacus), (XJTU, _xjtu))
+    else:
         raise ValueError("未知的公众号索引")
     items = []
-    for url, parse in ((ABACUS, _abacus), (XJTU, _xjtu)):
+    for url, parse in indexes:
         try:
             page = BeautifulSoup(sources.fetch(url).decode("utf-8"), "html.parser")
         except (OSError, ValueError, ParserRejectedMarkup):
             continue
-        items.extend(parse(page, NAMES[feed]))
+        items.extend(parse(page, name))
     if not items:
         raise ValueError("公开索引暂无可核对的微信原文")
     return sources.latest_wechat(items)

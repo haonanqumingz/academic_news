@@ -80,7 +80,7 @@ class SubscriptionMatch(unittest.TestCase):
             with self.subTest(field=name):
                 self.assertFalse(self.match("Films", "界面热导", **{name: "TBC"})[0])
                 self.assertFalse(self.match("Films", "TBC", **{name: "TBC"})[0])
-        self.assertEqual(self.match("Films", must=["TBC"], journal="TBC"), (True, "TBC", 0))
+        self.assertEqual(self.match("Films", must=["TBC"], journal="TBC"), (False, "缺少 · TBC", 0))
         snippet = dict(evidence="联网检索", excerpt="Thermal boundary conductance")
         self.assertFalse(self.match("Films", "界面热导", **snippet)[0])
         self.assertEqual(self.match("Films", "thermal boundary conductance", **snippet),
@@ -91,9 +91,46 @@ class SubscriptionMatch(unittest.TestCase):
                                     excerpt="An overview of TBC")[0])
         self.assertTrue(self.match("DFT study", "第一性原理", **snippet)[0])
 
+    def test_personal_literal_constraints_use_content_and_keep_field_boundaries(self):
+        for field in (dict(journal="TBC"), dict(authors="TBC"), dict(summary="TBC"),
+                      dict(tags=["TBC"]), dict(excerpt="TBC", evidence="联网检索")):
+            with self.subTest(field=field):
+                self.assertFalse(self.match("Films", must=["TBC"], **field)[0])
+                self.assertTrue(self.match("Films", exclude=["TBC"], **field)[0])
+        self.assertTrue(self.match("Films", must=["TBC"], excerpt="TBC", evidence="论文摘要")[0])
+        self.assertFalse(self.match("Films", exclude=["TBC"], excerpt="TBC", evidence="论文摘要")[0])
+        self.assertFalse(self.match("Thermal boundary", must=["thermal boundary conductance"],
+                                    excerpt="conductance")[0])
+        self.assertFalse(self.match("Films", "SiC", must=["TBC"], excerpt="TBC", journal="SiC")[0])
+        self.assertTrue(self.match("Films", must=["TBC"], journal="TBC", personal=False)[0])
+
+    def test_broad_words_are_support_only_with_a_specific_topic(self):
+        from labbrief.recommendations import semantic
+
+        self.assertEqual(semantic.support_terms(["SiC", "碳化硅", "界面热导"]), ["SiC", "碳化硅"])
+        self.assertEqual(semantic.support_terms(["SiC", "碳化硅", "SiO₂"]), [])
+        self.assertEqual(semantic.support_terms(["urban ecology", "galaxy evolution"]), [])
+        self.assertFalse(self.match("SiC color centers", "SiC", "碳化硅", "界面热导")[0])
+        self.assertTrue(self.match("SiC color centers", "SiC", "碳化硅")[0])
+        self.assertTrue(self.match("SiC color centers", "SiC", "界面热导", must=["centers"])[0])
+        self.assertTrue(self.match("SiC/SiO2 interfaces", "SiC", "SiO2", "界面热导")[0])
+        self.assertTrue(self.match("Galaxy evolution", "galaxy evolution", "urban design")[0])
+        self.assertFalse(self.match("A new model", "model", "galaxy evolution")[0])
+
     def test_team_and_news_keep_literal_filters(self):
         title = "Thermal boundary conductance"
         self.assertFalse(self.match(title, "界面热导", personal=False)[0])
         self.assertFalse(self.match(title, "界面热导", kind="ai")[0])
         self.assertEqual(self.match("Self heating 自热", "self heating", "自热", personal=False),
                          (True, "self heating、自热", 4))
+
+    def test_bilingual_search_expansions_also_match_at_local_selection(self):
+        from labbrief.recommendations import semantic
+
+        for concept in ("大语言模型", "城市热岛", "睡眠质量", "教育公平", "可再生能源", "星系演化"):
+            forms = semantic.equivalent_forms(concept)
+            with self.subTest(concept=concept):
+                self.assertGreaterEqual(len(forms), 2)
+                for phrase in forms[1:]:
+                    self.assertEqual(self.match(phrase, concept), (True, concept, 2))
+                    self.assertEqual(self.match(concept, phrase), (True, phrase, 2))

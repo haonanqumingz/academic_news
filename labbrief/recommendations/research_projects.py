@@ -48,20 +48,36 @@ class Groups:
         self.manual = dict(c.execute("SELECT doc,coalesce(project,0) FROM paper_projects"))
         self.by_doc = {}
         self.related = {}
+        self.focused = set()
+        self.weak_prior = set()
         self.groups = {0: {}}
         terms = {}
+        anchors = {}
         for p in self.projects:
             self.groups[p["id"]] = {}
+            support = set(semantic.support_terms(p["terms"]))
+            anchors[p["id"]] = {semantic.term_key(w) for w in p["terms"] if w not in support}
             for word in p["terms"]:
                 terms.setdefault(semantic.term_key(word), set()).add(p["id"])
+        multiple = sum(bool(group) for group in anchors.values()) > 1
         for doc, paper in items.items():
             if not s.reading_paper(paper):
                 continue
             project = self.manual.get(doc, 0)
             if doc not in self.manual and terms:
-                project, related = self._classify(paper, terms)
+                project, related, hits = self._classify(paper, terms)
+                # A shared collection can span unrelated projects. A lone hit
+                # on a multi-term project supplies little project evidence.
+                if multiple and len(hits) < 2 and (not project or len(anchors[project]) > 1):
+                    self.weak_prior.add(doc)
                 if related:
                     self.related[doc] = related
+                # A project with both "SiC" and "interface conductance" must not
+                # turn a lone material hit back into an on-topic recommendation.
+                if project and hits & anchors[project]:
+                    self.focused.add(doc)
+            elif project:
+                self.focused.add(doc)
             self.by_doc[doc] = project
             self.groups[project][doc] = paper
         for p in self.projects:
@@ -81,8 +97,8 @@ class Groups:
         # projects cannot create multiple votes, nor can an inferred link break ties.
         distinct = {pid for word in strong if len(terms[word]) == 1 for pid in terms[word]}
         if len(distinct) < 2 or (primary and primary not in distinct):
-            return primary, []
-        return primary, sorted(distinct - {primary})
+            return primary, [], hits
+        return primary, sorted(distinct - {primary}), hits
 
     def subset(self, project):
         if project not in self.groups:

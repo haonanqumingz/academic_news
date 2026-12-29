@@ -85,6 +85,7 @@ def autorun(toggle=False):
 
 def desktop(url, home, activation):
     import webview
+    from labbrief.window_state import WindowState
     from server import app
     from webview.platforms import winforms
     from System.Drawing import Icon
@@ -104,6 +105,9 @@ def desktop(url, home, activation):
     # All WinForms callbacks, including restoration, execute on the window's STA thread.
     def attach():
         form = window.native
+        placement = WindowState(form, Forms)
+        if not window.hidden:
+            placement.restore()
 
         def pick(pdf=False):
             chosen = []
@@ -124,6 +128,13 @@ def desktop(url, home, activation):
 
         app.state.pick_folder = pick
         app.state.pick_pdf = lambda: pick(pdf=True)
+
+        def open_backups():
+            folder = home / "backups"
+            folder.mkdir(exist_ok=True)
+            os.startfile(folder)
+
+        app.state.open_backups = open_backups
         tray = Forms.NotifyIcon()
         menu = Forms.ContextMenuStrip()
         timer = Forms.Timer()
@@ -131,18 +142,20 @@ def desktop(url, home, activation):
         tipped = False
 
         def show(*_):
+            if not form.Visible or form.WindowState == Forms.FormWindowState.Minimized:
+                placement.restore()
             form.Show()
-            if form.WindowState == Forms.FormWindowState.Minimized:
-                form.WindowState = Forms.FormWindowState.Normal
             form.Activate()
             form.BringToFront()
 
         def check_activation(*_):
+            placement.remember()
             if win32event.WaitForSingleObject(activation, 0) == win32event.WAIT_OBJECT_0:
                 show()
 
         def close(sender, event):
             nonlocal tipped
+            placement.remember(closing=True)
             if not exiting and event.CloseReason == Forms.CloseReason.UserClosing:
                 event.Cancel = True
                 form.Hide()

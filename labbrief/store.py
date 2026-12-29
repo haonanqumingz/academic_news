@@ -9,8 +9,8 @@ import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
 
-from labris import dois, key, url
-from labbrief.feeds.sources import CN, SOURCES, tags
+from labris import DOI, dois, key, url
+from labbrief.feeds.sources import CN, SOURCES, TOPIC_NAMES, TOPIC_TERM_LIMIT, tags, topic_terms
 
 ROOT = Path(__file__).resolve().parents[1]
 DATA = Path(os.getenv("LAB_HOME", ROOT / "runtime")).resolve()
@@ -65,6 +65,7 @@ DEFAULT_PROFILE = (
     "2）同样重视 arXiv 最新一手预印本中的新架构、新训练/蒸馏/主动学习范式、推理加速、表征复用与权威综述；"
     "3）尽量减少纯应用导向或冷门小众体系。篇数不固定，按当天实际质量自主决定，宁缺毋滥。"
 )
+GENERAL_PROFILE = "根据论文的研究问题、证据质量、方法与局限筛选。没有明确的研究方向时，不假设读者的学科或研究对象。"
 
 
 def default_rules():
@@ -80,7 +81,7 @@ def default_rules():
         smart_curate=True,
         profile="",
         topics={
-            t: dict(enabled=True, any=[], must=[], exclude=[], sources=[], limit=5, preprints=False)
+            t: dict(enabled=True, any=[], must=[], exclude=[], sources=[], limit=5, preprints=False, clues=False)
             for t in TOPICS
         },
     )
@@ -95,10 +96,19 @@ def rules(c, uid):
     merged = {**base, **saved}
     saved_topics = saved.get("topics") if isinstance(saved.get("topics"), dict) else {}
     merged["topics"] = {t: {**base["topics"][t], **saved_topics.get(t, {})} for t in TOPICS}
+    # A pre-rotation bilingual profile disclosed at most 18 interests. Keep
+    # the remainder local on upgrade and on restore, until the user opts in.
+    if (PERSONAL and not merged.pop("_rotate_terms", False)
+            and merged.get("search_mode") == "bilingual" and not merged.get("query_terms")):
+        words = topic_terms(merged["topics"]["paper"]["any"], limit=TOPIC_TERM_LIMIT + 1)
+        if len(words) > TOPIC_TERM_LIMIT:
+            merged["query_terms"] = words[:TOPIC_TERM_LIMIT]
     return merged
 
 
 def save_rules(c, uid, value):
+    if PERSONAL and value.get("search_mode") == "bilingual" and not value.get("query_terms"):
+        value = dict(value, _rotate_terms=True)
     c.execute("INSERT OR REPLACE INTO prefs VALUES(?,?)", (uid, pack(value)))
     if PERSONAL:
         # Here the one user's AI preference also controls background collection.
@@ -112,6 +122,55 @@ def modules(c):
 def enabled(c, code):
     row = c.execute("SELECT enabled FROM switches WHERE code=?", (code,)).fetchone()
     return bool(row and row[0])
+
+
+def source_catalog(c):
+    """Personal sources belong to a single database, never the process-wide defaults."""
+    if not PERSONAL:
+        return SOURCES
+    if enabled(c, "topic_search"):
+        catalog = {
+            code: (TOPIC_NAMES.get(code, name), topic, url, kind)
+            for code, (name, topic, url, kind) in SOURCES.items()
+            if code in TOPIC_NAMES or (topic == "ai" and kind != "wechat")
+        }
+    else:
+        catalog = SOURCES.copy()
+        if rules(c, 1).get("search_mode", "default") != "default":
+            for code, label in TOPIC_NAMES.items():
+                catalog[code] = (label, *catalog[code][1:])
+    for issn, name in c.execute("SELECT issn,name FROM journal_subscriptions ORDER BY name"):
+        catalog["journal-" + issn] = (name, "paper", issn, "journal")
+    return catalog
+
+
+def search_phrases(c):
+    """None preserves legacy public queries. [] intentionally skips topic searches."""
+    from labbrief.feeds.topic_plan import phrases
+
+    pref = rules(c, 1)
+    mode = pref.get("search_mode", "default")
+    if mode == "default" and not enabled(c, "topic_search"):
+        return None
+    words = (pref.get("query_terms") if mode != "default" else None) or pref["topics"]["paper"]["any"]
+    return phrases(words, bilingual=mode == "bilingual")
+
+
+def collection_sources(c):
+    active = modules(c)
+    terms = search_phrases(c) if PERSONAL else None
+    paper = rules(c, 1)["topics"]["paper"] if terms is not None else None
+    selected = {}
+    for code, source in source_catalog(c).items():
+        if not active.get(code) or not active.get(source[1]):
+            continue
+        if paper is not None and source[1] == "paper":
+            if not paper["enabled"]:
+                continue
+            if code in TOPIC_NAMES and (not terms or (code == "arxiv" and not paper["preprints"])):
+                continue
+        selected[code] = source
+    return selected
 
 
 def can_deliver(c, uid):
@@ -203,12 +262,31 @@ def init():
             cols = {r[1] for r in c.execute(f"PRAGMA table_info({tbl})")}
             if "roaming_notes" not in cols:
                 c.execute(f"ALTER TABLE {tbl} ADD COLUMN roaming_notes TEXT NOT NULL DEFAULT '[]'")
+        # Only a new personal library opts into keyword-driven sources. Do not
+        # transmit an existing user's locally saved filters on upgrade.
+        fresh = PERSONAL and not c.execute("SELECT 1 FROM users").fetchone()
+        if fresh:
+            c.execute("INSERT OR REPLACE INTO switches VALUES('topic_search',1)")
+        by_topic = PERSONAL and enabled(c, "topic_search")
         for code in [*SOURCES, *FEATURES]:
+            initial = code not in ("delivery", "bot", "summary")
+            if by_topic and code in SOURCES:
+                initial = code in TOPIC_NAMES or (
+                    SOURCES[code][1] == "ai" and SOURCES[code][3] != "wechat"
+                )
             c.execute(
                 "INSERT OR IGNORE INTO switches VALUES(?,?)",
-                (code, int(code not in ("delivery", "bot", "summary"))),
+                (code, int(initial)),
             )
         if PERSONAL:
+            from labbrief.feeds import github_digest
+
+            github_digest.init(c)
+            c.execute("""CREATE TABLE IF NOT EXISTS wx_post_votes(
+                doc INTEGER PRIMARY KEY REFERENCES docs(id) ON DELETE CASCADE,
+                vote INTEGER NOT NULL CHECK(vote IN (-1,1)), updated TEXT NOT NULL)""")
+            c.execute("""CREATE TABLE IF NOT EXISTS journal_subscriptions(
+                issn TEXT PRIMARY KEY, name TEXT NOT NULL)""")
             c.execute("""CREATE TABLE IF NOT EXISTS personal_wx_rss(
                 feed TEXT PRIMARY KEY, url TEXT NOT NULL UNIQUE, biz TEXT NOT NULL)""")
             c.executemany("INSERT OR IGNORE INTO switches(code,enabled) VALUES(?,1)",
@@ -238,26 +316,26 @@ def init():
             c.execute("""CREATE TABLE IF NOT EXISTS daily_guides(
                 period TEXT NOT NULL, doc INTEGER NOT NULL REFERENCES docs(id) ON DELETE CASCADE,
                 source TEXT NOT NULL, note TEXT NOT NULL, PRIMARY KEY(period,doc))""")
+            c.execute("""CREATE TABLE IF NOT EXISTS library_guides(
+                doc INTEGER PRIMARY KEY REFERENCES docs(id) ON DELETE CASCADE,
+                source TEXT NOT NULL, note TEXT NOT NULL)""")
+            c.execute("""CREATE TABLE IF NOT EXISTS library_auto(
+                id INTEGER PRIMARY KEY CHECK(id=1), enabled INTEGER NOT NULL,
+                last_doc INTEGER NOT NULL, revision INTEGER NOT NULL)""")
+            c.execute("""CREATE TABLE IF NOT EXISTS library_jobs(
+                content TEXT PRIMARY KEY, doc INTEGER NOT NULL REFERENCES docs(id) ON DELETE CASCADE,
+                state TEXT NOT NULL)""")
+            # Paid requests surviving a user-initiated restore cannot rely on old document IDs.
+            c.execute("CREATE TABLE IF NOT EXISTS guide_history(content TEXT PRIMARY KEY, note TEXT)")
             c.execute("""CREATE TABLE IF NOT EXISTS ablesci_requests(
                 doc INTEGER PRIMARY KEY REFERENCES docs(id) ON DELETE CASCADE,
                 state TEXT NOT NULL, updated TEXT NOT NULL)""")
-        if PERSONAL and not c.execute("SELECT 1 FROM users").fetchone():
+        if fresh:
             c.execute("INSERT INTO users(id,name,admin) VALUES(1,'我',1)")
             p = default_rules()
+            p["search_mode"] = "bilingual"
             p["smart_curate"] = False
-            p["profile"] = (
-                "关注机器学习势、分子动力学、第一性原理、声子与界面传热，"
-                "以及 Si、SiC、SiO₂、SOI 和 LDMOS 器件自热。兼顾方法开发和材料应用。"
-            )
-            p["topics"]["paper"].update(
-                any=[
-                    "机器学习势", "分子动力学", "第一性原理", "声子", "热导", "传热", "界面",
-                    "thermal transport", "thermal conduct", "thermal boundary", "interface",
-                    "SiC", "silicon carbide", "SiO2", "silicon dioxide", "SOI", "LDMOS",
-                    "自热", "self-heating",
-                ],
-                preprints=True,
-            )
+            p["topics"]["paper"].update(preprints=True, clues=False)
             p["topics"]["ai"]["enabled"] = False
             save_rules(c, 1, p)
         if DEMO and not c.execute("SELECT 1 FROM users").fetchone():
@@ -343,8 +421,27 @@ def put(c, item, owner, code):
     canonical = key(obj)
     c.execute("INSERT OR IGNORE INTO docs(canonical) VALUES(?)", (canonical,))
     doc = c.execute("SELECT id FROM docs WHERE canonical=?", (canonical,)).fetchone()[0]
+    if PERSONAL and not owner and reading_paper(obj):
+        if code in ("openalex", "arxiv"):
+            from labbrief.feeds.sources import topic_terms
+
+            hits = topic_terms(item.get("searchHits"))
+            if hits:
+                obj["searchHits"] = hits
+        if code == "openalex-related":
+            previous = c.execute("SELECT payload FROM evidence WHERE doc=? AND owner=0 AND source=?",
+                                 (doc, code)).fetchone()
+            links = json.loads(previous[0]).get("related", []) if previous else []
+            for link in item.get("related", ()):
+                if (isinstance(link, dict) and link.get("kind") in ("similar", "citation")
+                        and isinstance(link.get("doi"), str) and DOI.fullmatch(link["doi"])):
+                    value = {"kind": link["kind"], "doi": link["doi"].lower()}
+                    if value not in links:
+                        links.append(value)
+            obj["related"] = links
     # A transient metadata-only response must not discard a verified public abstract.
-    if (PERSONAL and owner == 0 and code in SOURCES and SOURCES[code][3] != "wechat"
+    if (PERSONAL and owner == 0 and (code == "openalex-related" or code.startswith("journal-") or
+            (code in SOURCES and SOURCES[code][3] != "wechat"))
             and obj.get("doi") and obj["type"] == "paper"
             and (not obj.get("excerpt") or obj.get("evidence") in ("仅题录", "订阅描述"))):
         previous = c.execute("SELECT payload FROM evidence WHERE doc=? AND owner=0 AND source=?",
@@ -405,6 +502,7 @@ def visible(c, uid, only=None):
         records.setdefault(r["doc"], []).append((r, obj))
     acts, ratings = {}, {}
     personal = PERSONAL and uid == 1
+    votes = dict(c.execute("SELECT doc,vote FROM wx_post_votes")) if personal else {}
     act_sql = "SELECT * FROM activities WHERE uid=?"
     if personal:
         act_sql = """SELECT a.*,r.stars,r.updated FROM activities a
@@ -439,6 +537,8 @@ def visible(c, uid, only=None):
         )
         if wxfeeds.is_feed(r["source"]):
             obj["wx"] = True
+            if personal:
+                obj["wxVote"] = votes.get(doc, 0)
             obj["followed"] = bool(followed)
             obj["wxFeed"] = r["source"].removeprefix("wx:")
             reason = wxfeeds.ad_reason(obj["title"])
@@ -464,6 +564,10 @@ def visible(c, uid, only=None):
             links=sorted(set(links.get(doc, []))),
             image=obj.get("image") or images.get(doc) or "",
         )
+        if personal and reading_paper(obj):
+            from labbrief.recommendations import discovery
+
+            discovery.annotate(obj, items)
         if DEMO and not obj["private"] and obj["doi"] in NOTES:
             note = NOTES[obj["doi"]]
             obj["headline"] = note["headline"]

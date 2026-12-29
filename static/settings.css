@@ -1,0 +1,106 @@
+/* Personal edition. The same six destinations remain visible at narrow widths. */
+.settings-frame {
+  display: grid;
+  grid-template-columns: 188px minmax(0, 1fr);
+  align-items: start;
+  gap: clamp(24px, 4vw, 58px);
+  max-width: 1120px;
+  margin: 0 auto;
+}
+.settings-nav {
+  display: grid;
+  gap: 4px;
+  position: sticky;
+  top: 138px;
+  padding-right: 18px;
+  border-right: 1px solid var(--rule);
+}
+.settings-nav strong {
+  padding: 3px 12px 12px;
+  font: bold 20px/1.5 var(--font-serif);
+}
+.settings-nav button {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 44px;
+  padding: 8px 12px;
+  font-size: 15px;
+  color: var(--ink-2);
+  border-radius: 6px;
+}
+.settings-nav svg { width: 18px; height: 18px; }
+.settings-nav button:hover { background: var(--wash); }
+.settings-nav button[aria-current] {
+  color: var(--accent-hover);
+  background: var(--accent-soft);
+  font-weight: 650;
+}
+.settings-body, .settings-frame .settings { min-width: 0; overflow-wrap: anywhere; }
+.settings-frame .page-head {
+  padding: 0 0 6px;
+  border: 0;
+  gap: 8px 20px;
+  align-items: center;
+}
+.settings-frame .page-head h1 { font-size: 25px; line-height: 1.4; }
+.settings-frame .page-desc { margin-top: 4px; font-size: 14px; }
+.settings-frame .sheet { border-radius: 9px; }
+.settings-frame .foot { border-color: var(--rule); }
+.settings-frame .compact-btn span { display: inline; }
+.settings-frame .source-info { min-width: 0; }
+.settings-frame .source { flex-wrap: wrap; }
+.journal-subscriptions h2 { font: bold 18px/1.4 var(--font-serif); }
+.journal-subscriptions p { margin-top: 8px; }
+.journal-subscriptions details { margin-top: 12px; }
+.journal-subscriptions summary { cursor: pointer; font-size: 14px; font-weight: 600; }
+.journal-subscriptions summary small { margin-left: 8px; font-weight: 400; }
+.journal-subscriptions .source-info, #journalResults .source-info { flex: 1 1 255px; overflow-wrap: anywhere; }
+.journal-subscriptions .source .tools { flex-wrap: wrap; }
+.journal-query { display: flex; flex-wrap: wrap; gap: 10px; }
+.journal-query input { flex: 1 1 190px; min-width: 0; }
+#journalResults:empty { display: none; }
+.settings-frame .sheet, .settings-frame .fields > * { min-width: 0; }
+.settings-frame .reading-tool h3, .tool-row h3 { font: bold 17px/1.5 var(--font-serif); }
+.tool-row + .tool-row { border-top: 1px solid var(--rule-soft); padding-top: 14px; }
+.tool-row:not(:last-child) { padding-bottom: 14px; }
+.tool-row p { margin-top: 4px; }
+#backupList { margin: 12px 0 16px; padding: 0; list-style: none; }
+#backupList li { padding: 14px 0; border-top: 1px solid var(--rule-soft); }
+#backupPanel .fine, .restore-preview p { margin-top: 4px; }
+#backupStatus { font-size: 14px; color: var(--c-ok); }
+#backupStatus:empty { display: none; }
+#backupStatus.tool-error { color: var(--accent-hover); }
+#backupPanel[aria-busy] { cursor: progress; }
+.restore-preview > div:not(.modal-foot) { padding-bottom: 12px; border-bottom: 1px solid var(--rule); }
+.date-archives {
+  display: flex;
+  justify-content: space-between;
+  padding-bottom: 12px;
+  margin-bottom: 6px;
+  border-bottom: 1px solid var(--rule-soft);
+}
+@media (max-width: 900px) {
+  .settings-frame { display: block; }
+  .settings-nav {
+    position: static;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    padding: 0 0 14px;
+    margin-bottom: 16px;
+    border: none;
+    border-bottom: 1px solid var(--rule);
+  }
+  .settings-nav strong { display: none; }
+  .settings-nav button[data-act="go:backups"] { grid-column: 1 / -1; flex-direction: row; }
+  .settings-nav button { justify-content: center; padding: 6px 2px; font-size: 14px; gap: 6px; }
+  .settings-frame .sheet { padding: 16px; }
+  .settings-frame .subscription-options { padding-block: 0; }
+}
+@media (max-width: 520px) {
+  .settings-nav button { flex-direction: column; gap: 4px; }
+  .settings-frame .page-head h1 { font-size: 22px; }
+  .settings-body .fields { grid-template-columns: minmax(0, 1fr); }
+  .settings-body .tool-row > div { flex: 1 1 160px; }
+  .settings-frame .subscription-delivery { gap: 8px; }
+  .settings-body .subscription-time { align-items: flex-start; }
+}

@@ -1,4 +1,4 @@
-"""Only operator-configured public sources are fetched. Submissions are never crawled."""
+"""Fetch fixed public sources and optional keyword searches. Never crawl submissions."""
 
 import base64
 import datetime as dt
@@ -41,7 +41,7 @@ OPENALEX_ENDPOINT = (
     "&sort=publication_date:desc&per-page=30"
 )
 
-# Fixed public searches only. Never substitute profile, reading or project text.
+# Legacy public searches. Never substitute profile, reading or project text.
 # Keep the old page budgets (40 and 30) across separate topic queries so high
 # volume methods papers cannot fill the entire feed before local ranking.
 _ARXIV_CATEGORIES = (
@@ -78,6 +78,47 @@ _PERSONAL_OPENALEX = (
      ' OR MLIP OR "molecular dynamics" OR "density functional"'),
 )
 
+TOPIC_NAMES = {"arxiv": "arXiv", "openalex": "OpenAlex"}
+TOPIC_GROUP_SIZE = 6
+TOPIC_TERM_LIMIT = 3 * TOPIC_GROUP_SIZE
+TOPIC_TERM_LENGTH = 80
+_PRIVATE_TERM = re.compile(
+    r"(?:^|\s)(?:\.{0,2}/|www\.|localhost\b|bearer\s)|\b(?:\d{1,3}\.){3}\d{1,3}\b"
+    r"|\b[a-z0-9-]+\.[a-z]{2,}\b|SCT[\w-]{8,}|\b(?:sk-|tvly-|ghp_|github_pat_)[\w-]{6,}",
+    re.I,
+)
+
+
+def topic_terms(terms, *, limit=TOPIC_TERM_LIMIT):
+    """Accept only an explicit list of short, literal phrases, never a profile or mapping."""
+    if not isinstance(terms, (list, tuple)):
+        return []
+    accepted = {}
+    for raw in terms:
+        if not isinstance(raw, str) or len(raw) > 160:
+            continue
+        word = unicodedata.normalize("NFKC", raw).strip()
+        if not re.fullmatch(r"[\w .+\-/#&'()]+", word) or not any(c.isalnum() for c in word):
+            continue
+        word = " ".join(word.split())
+        if len(word) > TOPIC_TERM_LENGTH or _PRIVATE_TERM.search(word):
+            continue
+        accepted.setdefault(word.casefold(), word)
+        if len(accepted) == limit:
+            break
+    return list(accepted.values())
+
+
+def _topic_queries(kind, words):
+    # At most five ORs per request. Spread the existing result budget over all batches.
+    prefix = "all:" if kind == "arxiv" else ""
+    count = (len(words) + TOPIC_GROUP_SIZE - 1) // TOPIC_GROUP_SIZE
+    limit, extra = divmod(40 if kind == "arxiv" else 30, count)
+    for i in range(count):
+        group = words[i * TOPIC_GROUP_SIZE : (i + 1) * TOPIC_GROUP_SIZE]
+        query = " OR ".join(f'{prefix}"{w}"' for w in group)
+        yield f"第 {i + 1} 组", limit + (i < extra), query
+
 # display name, topic, endpoint, protocol
 SOURCES = {
     "arxiv": ("arXiv · 材料与力场前沿", "paper", ARXIV_ENDPOINT, "arxiv"),
@@ -104,7 +145,7 @@ JOURNALS = {
     "prb": ("Physical Review B", "2469-9950"),
     "jcp": ("The Journal of Chemical Physics", "0021-9606"),
 }
-_RSS_JOURNALS = {"npj": "2057-3960", "nmat": "1476-1122"}
+RSS_ISSNS = {"npj": "2057-3960", "nmat": "1476-1122", "prl": "0031-9007"}
 if os.getenv("LAB_MODE") == "personal":
     JOURNALS.update(
         ted=("IEEE Transactions on Electron Devices", "0018-9383"),
@@ -124,24 +165,24 @@ _arxiv_lock = threading.Lock()
 _next_arxiv_request = 0.0
 
 
-def request_crossref(endpoint):
+def request_crossref(endpoint, **options):
     """Share a serial queue across journal collection and interactive DOI lookups."""
     global _next_request
     with _crossref_lock:
         time.sleep(max(0, _next_request - time.monotonic()))
         try:
-            return json.loads(fetch(endpoint))["message"]
+            return json.loads(fetch(endpoint, **options))["message"]
         finally:
             _next_request = time.monotonic() + 1
 
 
-def _request_arxiv(endpoint):
+def _request_arxiv(endpoint, **options):
     """arXiv legacy API requires a single connection and a three-second interval."""
     global _next_arxiv_request
     with _arxiv_lock:
         time.sleep(max(0, _next_arxiv_request - time.monotonic()))
         try:
-            return fetch(endpoint)
+            return fetch(endpoint, **options)
         finally:
             _next_arxiv_request = time.monotonic() + 3
 
@@ -282,14 +323,17 @@ def crossref(row):
     )
 
 
-def fetch(endpoint, *, timeout=(6, 22)):
+def fetch(endpoint, *, timeout=(6, 22), allow_redirects=True):
     with requests.get(
         endpoint,
         timeout=timeout,
+        allow_redirects=allow_redirects,
         stream=True,
         headers={"User-Agent": "LabBrief/1.0 (research journal reader)"},
     ) as r:
         r.raise_for_status()
+        if not allow_redirects and 300 <= r.status_code < 400:
+            raise ValueError("关键词检索不跟随重定向")
         body = bytearray()
         for chunk in r.iter_content(65536):
             body.extend(chunk)
@@ -509,7 +553,7 @@ def _journal_fallback(code, name):
     if code in JOURNALS:
         name, issn = JOURNALS[code]
     else:
-        issn = _RSS_JOURNALS[code]
+        issn = RSS_ISSNS[code]
     rows = _openalex_batch(
         f"primary_location.source.issn:{issn},from_publication_date:{since},"
         f"to_publication_date:{today},has_abstract:true,type:article|review,is_retracted:false",
@@ -587,32 +631,45 @@ class _PartialFeed(list):
         self.warning = "部分检索未完成 · " + "、".join(warnings)
 
 
-def _personal_feed(name, topic, kind):
-    groups = _PERSONAL_ARXIV if kind == "arxiv" else _PERSONAL_OPENALEX
+def _personal_feed(name, topic, kind, terms=None):
+    if terms is None:
+        groups = _PERSONAL_ARXIV if kind == "arxiv" else _PERSONAL_OPENALEX
+        journals = f"primary_location.source.issn:{_PERSONAL_ISSNS},"
+        options = {}
+    else:
+        words = topic_terms(terms)
+        if not words:
+            return []
+        groups = _topic_queries(kind, words)
+        journals = ""
+        options = {"allow_redirects": False}
     today = dt.datetime.now(CN).date()
     since = today - dt.timedelta(days=14)
     unique, warnings = {}, []
     failure = None
+    returned_for = {}
     for label, limit, query in groups:
+        # OpenAlex and arXiv do not tell us which OR clause matched.
+        # Retain only terms from requests that actually returned this record.
+        requested = re.findall(r'"([^"]+)"', query) if terms is not None else []
         try:
             if kind == "arxiv":
                 endpoint = "https://export.arxiv.org/api/query?" + urlencode({
                     "search_query": query, "sortBy": "submittedDate",
                     "sortOrder": "descending", "max_results": limit,
                 })
-                rows = arxiv_feed(_request_arxiv(endpoint), name, topic)
+                rows = arxiv_feed(_request_arxiv(endpoint, **options), name, topic)
             else:
                 endpoint = "https://api.openalex.org/works?" + urlencode({
                     "search.title_and_abstract": query,
                     "filter": (
                         f"from_publication_date:{since},to_publication_date:{today},"
-                        f"primary_location.source.issn:{_PERSONAL_ISSNS},"
-                        "has_abstract:true,type:article|review,is_retracted:false"
+                        f"{journals}has_abstract:true,type:article|review,is_retracted:false"
                     ),
                     "sort": "publication_date:desc",
                     "per_page": limit,
                 })
-                data = json.loads(fetch(endpoint))
+                data = json.loads(fetch(endpoint, **options))
                 if not isinstance(data, dict) or not isinstance(data.get("results"), list):
                     raise ValueError("OpenAlex 未返回检索结果")
                 if (data.get("meta") or {}).get("timed_out"):
@@ -621,19 +678,39 @@ def _personal_feed(name, topic, kind):
                 rows = _openalex_rows(data["results"], name, topic)
             for row in islice(rows, limit):
                 ident = key(row)
+                if requested:
+                    returned_for.setdefault(ident, []).extend(requested)
                 if ident not in unique or len(row["excerpt"]) > len(unique[ident]["excerpt"]):
                     unique[ident] = row
         except (OSError, ValueError, XML.ParseError, TypeError, AttributeError) as exc:
             # Keep status codes, never remote error text, response bodies or URLs.
             status = getattr(getattr(exc, "response", None), "status_code", None)
             warnings.append(label + " " + (f"HTTP {status}" if status else type(exc).__name__))
-            failure = exc
+            if terms is None:
+                failure = exc
+            elif status:
+                # HTTPError normally includes the complete query URL and response.
+                response = requests.Response()
+                response.status_code = status
+                failure = requests.HTTPError(f"HTTP {status}", response=response)
+            else:
+                failure = TimeoutError() if isinstance(exc, (requests.Timeout, TimeoutError)) else ValueError(warnings[-1])
             if status in (401, 403, 429, 503):
                 break
     if not unique:
         if failure:
             raise failure
+        if terms is not None:
+            return []
         raise ValueError("未取得有效条目")
+    if returned_for:
+        from labbrief.recommendations.semantic import search_hits
+
+        for ident, requested in returned_for.items():
+            item = unique[ident]
+            hits = search_hits(item, requested)
+            if hits:
+                item["searchHits"] = hits
     items = sorted(unique.values(), key=lambda item: item["date"], reverse=True)
     return _PartialFeed(items, warnings) if warnings else items
 
@@ -653,8 +730,10 @@ def wechat_data(path):
         return base64.b64decode("".join(data["content"].split()), validate=True)
 
 
-def read_source(code):
+def read_source(code, *, terms=None):
     name, topic, endpoint, kind = SOURCES[code]
+    if terms is not None and code in TOPIC_NAMES:
+        return _personal_feed(TOPIC_NAMES[code], topic, kind, terms)
     personal = os.getenv("LAB_MODE") == "personal"
     if kind in ("arxiv", "openalex") and personal:
         return _personal_feed(name, topic, kind)
@@ -699,7 +778,7 @@ def read_source(code):
             if not items:
                 raise ValueError("未取得有效条目")
         except (OSError, ValueError, XML.ParseError):
-            if not personal or code not in _RSS_JOURNALS:
+            if not personal or code not in ("npj", "nmat"):
                 raise
             items = _journal_fallback(code, name)
     if not items:

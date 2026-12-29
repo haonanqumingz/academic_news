@@ -42,7 +42,7 @@ def ingest(code, rows, error=None):
         if not enabled(c, code):
             return
         if not error:
-            if s.PERSONAL and SOURCES[code][1] == "paper" and SOURCES[code][3] == "wechat":
+            if s.PERSONAL and code in SOURCES and SOURCES[code][1] == "paper" and SOURCES[code][3] == "wechat":
                 from labbrief.feeds import wxfeeds
 
                 rows = wxfeeds.fresh_posts(c, code, rows)
@@ -63,13 +63,28 @@ def refresh(codes=None):
         return False
     try:
         with db() as c:
-            active = modules(c)
+            selected = s.collection_sources(c)
+            terms = s.search_phrases(c) if s.PERSONAL else None
         with ThreadPoolExecutor(max_workers=5) as pool:
-            work = {
-                pool.submit(read_source, k): k
-                for k in (codes or SOURCES)
-                if active[k] and active[SOURCES[k][1]]
-            }
+            from labbrief.recommendations import discovery
+
+            if s.PERSONAL and (not codes or discovery.CODE in codes):
+                tracking = pool.submit(discovery.refresh, retry=bool(codes))
+            else:
+                tracking = None
+            work = {}
+            for code, (name, _, endpoint, kind) in selected.items():
+                if codes and code not in codes:
+                    continue
+                if kind == "journal":
+                    from labbrief.feeds.journals import read_journal
+
+                    future = pool.submit(read_journal, endpoint, name)
+                elif terms is not None and code in ("arxiv", "openalex"):
+                    future = pool.submit(read_source, code, terms=terms)
+                else:
+                    future = pool.submit(read_source, code)
+                work[future] = code
             for future in as_completed(work):
                 code = work[future]
                 try:
@@ -77,6 +92,8 @@ def refresh(codes=None):
                 except Exception as exc:
                     status = getattr(getattr(exc, "response", None), "status_code", None)
                     ingest(code, [], f"HTTP {status}" if status else type(exc).__name__)
+            if tracking:
+                tracking.result()
         if not codes:
             from labbrief.feeds import wxfeeds
 
@@ -107,7 +124,7 @@ def wechat_post(item):
     return bool(item.get("wx")) and item.get("topic") == "paper" and item.get("type") == "clue"
 
 
-def match(item, pref, active):
+def match(item, pref, active, *, project=False):
     exclusion = reading_exclusion(item)
     if exclusion:
         return False, exclusion, 0
@@ -128,6 +145,8 @@ def match(item, pref, active):
         return False, "未订阅线索", 0
     post = s.PERSONAL and wechat_post(item)
     if post:
+        if item.get("wxVote") == -1:
+            return False, "对该推文不感兴趣", 0
         if not (p["any"] or p["must"]):
             return False, "请先填写论文关注词", 0
         if not item.get("followed") and not active.get(item.get("wxFeed")):
@@ -136,44 +155,49 @@ def match(item, pref, active):
 
         if not wxfeeds.article_link(item.get("url")):
             return False, "缺少有效的公众号文章链接", 0
-        # Only the original title and feed description can justify a match.
-        item = dict(item, summary="", journal="", authors="", tags=[])
         origins = {item["source"].casefold()}
     else:
         origins = {x.casefold() for x in item["sources"] + [item["journal"]]}
     if p["sources"] and not any(s.casefold() in origins for s in p["sources"]):
         return False, "来源未选择", 0
     title = item["title"].casefold()
-    text = " ".join(
-        [title, *item["tags"], item["excerpt"], item["summary"], item["journal"], item["authors"]]
-    ).casefold()
+    if s.PERSONAL and t == "paper":
+        # Author, journal, inferred tags and model text do not constitute content.
+        # Do not combine the end of a title and the beginning of an abstract.
+        excerpt = "" if item.get("evidence") == "联网检索" else item["excerpt"]
+        text = title + "\n" + excerpt.casefold()
+    else:
+        text = " ".join(
+            [title, *item["tags"], item["excerpt"], item["summary"], item["journal"], item["authors"]]
+        ).casefold()
     for w in p["exclude"]:
         if contains(w, text):
             return False, "已排除 · " + w, 0
     for w in p["must"]:
         if not contains(w, text):
             return False, "缺少 · " + w, 0
-    if s.PERSONAL and (s.reading_paper(item) or post) and (p["any"] or p["must"]):
+    if s.PERSONAL and t == "paper" and (p["any"] or p["must"]):
         from labbrief.recommendations import semantic
 
         # Only the optional interest list accepts aliases. The explicit must
         # and exclude constraints above still require the user's own spelling.
         scores = semantic.subscription_scores(item, p["any"])
-        if p["any"] and not scores:
-            return False, "未匹配关注词", 0
-        content = " ".join([item["excerpt"], *item["tags"]]).casefold()
+        if p["any"] and not any(scores.values()):
+            return False, "仅匹配作者、期刊或生成摘要" if scores else "未匹配关注词", 0
         for word in p["must"]:
-            scores.setdefault(word, 2 if contains(word, title) else 1 if contains(word, content) else 0)
+            scores[word] = 2 if contains(word, title) else 1
         concepts = {}
         for word, value in scores.items():
             key = semantic.term_key(word)
-            if key not in concepts or value > concepts[key][0]:
+            if value and (key not in concepts or value > concepts[key][0]):
                 concepts[key] = (value, word)
+        if not project and len(concepts) == 1:
+            _, word = next(iter(concepts.values()))
+            if word in semantic.support_terms(p["any"]):
+                return False, "仅命中辅助词 · " + word, 0
         score = sum(value for value, _ in concepts.values())
-        if p["any"] and not score:
-            return False, "仅匹配作者、期刊或生成摘要", 0
         return True, "、".join(semantic.post_term(word) if post else word
-                               for value, word in concepts.values() if value or not score), score
+                               for _, word in concepts.values()), score
     hits = [w for w in p["any"] if contains(w, text)]
     if p["any"] and not hits:
         return False, "未匹配关注词", 0
@@ -187,11 +211,14 @@ def mark_library(items, pref, active, collected, ranking):
     horizon = (now().date() - dt.timedelta(days=14)).isoformat()
     order = {}
     for doc, item in items.items():
-        ok, reason, score = match(item, pref, active)
+        ok, reason, score = ranking.match(item, pref, active)
         if item.get("wx"):
             item["wxMatch"] = ok and wechat_post(item)
             item["wxReason"] = ("匹配 · " + reason if ok else reason) if wechat_post(item) else ""
             ok = item["wxMatch"]
+        if s.reading_paper(item):
+            item["matchReason"] = reason
+            item["matchesSubscription"] = ok
         activity = item["activity"]
         kept = doc in collected or (item.get("projectManual") and item.get("projectId")) or any(
             activity.get(kind) for kind in ("save", "want", "read")
@@ -477,7 +504,7 @@ def _matches_pushed_memory(obj, mem_tokens, mem_refs):
     return bool(toks & mem_tokens)
 
 
-def learning_signals(c, uid, items, profile=None):
+def learning_signals(c, uid, items, profile=None, *, groups=None):
     """Local rank bonuses, separate from hard rules and from the model prompt."""
     if uid != 1:
         return {}
@@ -493,6 +520,10 @@ def learning_signals(c, uid, items, profile=None):
         if obj["topic"] == "paper" and obj["type"] == "paper":
             bonus, reasons = zotero_learning.match(obj, profile)
             if bonus:
+                if groups and obj["id"] in groups.weak_prior:
+                    # Less than one abstract match, like the cross-project tie breaker.
+                    bonus = min(bonus, 0.5)
+                    reasons = [*reasons, "跨项目共享，仅作弱参考"]
                 signals[obj["id"]] = (bonus, reasons)
     return signals
 
@@ -547,7 +578,7 @@ class Ranking:
     """One local scoring snapshot shared by preview, selection and explanations."""
 
     def __init__(self, c, uid, items, *, day=None):
-        self.zotero = learning_signals(c, uid, items)
+        self.zotero = {}
         self.feedback, self.adaptive, self.semantic = {}, {}, {}
         self.cross_project = {}
         self.groups = None
@@ -560,6 +591,7 @@ class Ranking:
         from labbrief.recommendations import semantic
 
         self.groups = research_projects.Groups(c, items)
+        self.zotero = learning_signals(c, uid, items, groups=self.groups)
         self.recent = recent_pushed_ids(c, uid, before_period=day.isoformat() if day else None)
         self.explore = enabled(c, "explore")
         self.use_semantic = enabled(c, "semantic")
@@ -586,6 +618,10 @@ class Ranking:
 
     def bonus(self, doc):
         return sum(scores[doc][0] for _, scores in self.components() if doc in scores)
+
+    def match(self, item, pref, active):
+        project = self.groups is not None and item["id"] in self.groups.focused
+        return match(item, pref, active, project=project)
 
     def balance(self, queue, limit, cutoff, *, explain=True):
         """Share close calls between weighted projects without filling empty quotas."""
@@ -702,7 +738,7 @@ def candidate_pool(c, uid, pref=None, items=None, omit=(), max_paper=50, max_oth
                 continue
             if s.PERSONAL and uid == 1 and wechat_post(obj):
                 continue
-            ok, reason, score = match(obj, pref, active)
+            ok, reason, score = ranking.match(obj, pref, active)
             if not ok:
                 reject[obj["id"]] = reason
                 continue
@@ -863,7 +899,7 @@ def curate_user(uid, force=False, omit=()):
         ][:10]
         if not pool:
             return None
-        profile = (pref.get("profile") or "").strip() or DEFAULT_PROFILE
+        profile = (pref.get("profile") or "").strip() or (s.GENERAL_PROFILE if s.PERSONAL else DEFAULT_PROFILE)
         limits = {t: pref["topics"][t]["limit"] for t in TOPICS if pref["topics"][t]["enabled"]}
         fp = sha(
             pack(
@@ -919,9 +955,9 @@ def curate_user(uid, force=False, omit=()):
         "你是资深科研情报编辑。请根据用户的「研究画像与筛选准则」，从 candidates 中精挑细选今天最值得读的条目，并顺便整理底部的「科学漫游」和「今日候选池」。\n"
         "筛选原则：\n"
         "1. **自主决定主栏篇数（宁缺毋滥）**：不要拘泥于固定条数！好文章多就多选（例如 6–10 篇，上限 12 篇），质量一般就少选（2–4 篇），绝不凑数。\n"
-        "2. **优先人类编辑筛选过的高可读性成果**：对 channel 为 websearch（高校官网新闻稿/科研媒体）或 wechat（专业公众号推文，如 AI4Mat前沿、材料人等）的成果给予高优先级；若某篇论文同时出现在顶刊（journal）和新闻/公众号里，优先入选并只保留最权威或信息最全的一条。\n"
-        "3. **同样重视 arXiv 一手前沿**：对 channel 为 arxiv 中有重要方法创新（新架构、标度律、推理加速、长程静电、哈密顿量/表征复用、新采样范式）的预印本必须充分纳入。\n"
-        "4. **方法/开发导向优先**：新架构/训练范式/推理加速/表征复用/评测基准/权威综述 > 纯应用或冷门体系。\n"
+        "2. **核对原始来源**：同一研究有论文和二次报道时，优先保留证据充分的原始论文。\n"
+        "3. **区分发表状态**：可纳入相关预印本，标明其发表状态，避免将初步结论视作定论。\n"
+        "4. **尊重读者偏好**：按读者的研究方向和筛选准则衡量价值，兼顾理论、方法、实证和应用研究。\n"
         "5. **今日候选池（rejected）**：从 candidates 中未入主栏但仍有参考价值的条目里挑 4–6 条，**必须带上原始 id**，用一句话简明概括其内容与未入主栏的原因，方便读者速览与点击原文。\n"
         "6. **科学漫游（roaming）**：从 roaming_candidates（以及 candidates 里偏跨界/笔记/工具/科普的条目）中挑 1–4 条扩展科研视野与思路的好资料（如个人学术讲义、方法论博客、开源教程、跨学科趣闻），**必须带上原始 id**，用一句话总结亮点。\n"
         "7. **去重与真实性**：与 pushed_memory 中实质相同的主题不要重复推荐；只能使用 candidates 或 roaming_candidates 中已有的 id，严禁编造。\n"
@@ -1079,9 +1115,12 @@ def _explore(queue, prefs, ranking, recent_cutoff, horizon):
 def _wechat_picks(posts, pref, active, day, previous, reject):
     """Rank a separate, local supplement so articles never displace research papers."""
     from labbrief.feeds import sources, wxfeeds
+    from labbrief.recommendations import semantic
 
     seen_links, seen_titles = set(), set()
     ranked = []
+    topic = pref["topics"]["paper"]
+    adjustments = semantic.post_feedback(posts, [*topic["any"], *topic["must"]])
     for post in posts:
         doc = post["id"]
         link = wxfeeds.article_link(post["url"])
@@ -1091,10 +1130,12 @@ def _wechat_picks(posts, pref, active, day, previous, reject):
             seen_titles.add(title)
             reject[doc] = "近期已推荐或已排除"
             continue
-        if post.get("blocked"):
+        if post.get("blocked") or post.get("wxVote") == -1:
             # Different share parameters can create a second local record.
             seen_links.add(link)
-            reject[doc] = post["blocked"]
+            reject[doc] = post.get("blocked") or "对该推文不感兴趣"
+            if post.get("wxVote") == -1:
+                seen_titles.add(title)
             continue
         ok, reason, score = match(post, pref, active)
         if not ok:
@@ -1106,6 +1147,9 @@ def _wechat_picks(posts, pref, active, day, previous, reject):
         if not wxfeeds.recent_post(post["date"], day):
             reject[doc] = "非最近 7 天的推文"
             continue
+        if bonus := adjustments.get(doc):
+            score += bonus
+            reason += " · 同主题推文获好评" if bonus > 0 else " · 同主题推文降权"
         ranked.append((dict(post, url=link, reason=reason, score=score), title))
 
     ranked.sort(key=lambda row: (row[0]["score"], row[0]["date"], row[0].get("published") or "", row[0]["id"]),
@@ -1119,7 +1163,9 @@ def _wechat_picks(posts, pref, active, day, previous, reject):
         seen_titles.add(title)
         unique.append(article)
     if len(unique) > 2:
-        other = next((i for i, row in enumerate(unique) if row["source"] != unique[0]["source"]), 1)
+        floor = max(0, adjustments.get(unique[1]["id"], 0))
+        other = next((i for i, row in enumerate(unique)
+                      if row["source"] != unique[0]["source"] and adjustments.get(row["id"], 0) >= floor), 1)
         unique.insert(1, unique.pop(other))
         for article in unique[2:]:
             reject[article["id"]] = "超出公众号推文上限"
@@ -1148,7 +1194,7 @@ def selection(c, uid, pref=None, items=None, omit=(), *, ranking=None, day=None)
             selected.extend(_wechat_picks(posts, pref, active, today, ranking.recent | set(omit), reject))
         return selected, reject
 
-    # Use today's Stage 1 LLM curation when available for this user (count decided by AI, up to 12).
+    # A cached selection predates any new exclusions, votes or reduced personal limits.
     if uid and pref.get("smart_curate", True):
         cur = get_curation(c, uid, today.isoformat())
         if cur and cur.get("picked"):
@@ -1159,7 +1205,7 @@ def selection(c, uid, pref=None, items=None, omit=(), *, ranking=None, day=None)
                 if doc_id in omit or doc_id not in items or doc_id in picked_ids:
                     continue
                 obj = items[doc_id]
-                ok, _, score = match(obj, pref, active)
+                ok, _, score = ranking.match(obj, pref, active)
                 if not ok:
                     continue
                 picked_ids.add(doc_id)
@@ -1176,10 +1222,19 @@ def selection(c, uid, pref=None, items=None, omit=(), *, ranking=None, day=None)
                     papers.sort(key=lambda x: ranking.bonus(x["id"]), reverse=True)
                     for i, paper in zip(slots, papers):
                         selected[i] = paper
+                if ranking.groups is not None:
+                    remaining = {topic: settings["limit"] for topic, settings in pref["topics"].items()}
+                    for paper in selected:
+                        topic = paper["topic"]
+                        if remaining[topic] == 0:
+                            reject[paper["id"]] = "超出条数"
+                        else:
+                            remaining[topic] -= 1
+                    selected = [x for x in selected if x["id"] not in reject]
                 for obj in items.values():
                     if obj["id"] in picked_ids or obj["id"] in omit:
                         continue
-                    ok, reason, _ = match(obj, pref, active)
+                    ok, reason, _ = ranking.match(obj, pref, active)
                     reject[obj["id"]] = reason if not ok else "未入选本期精筛"
                 return finish(selected, reject)
 
@@ -1190,7 +1245,7 @@ def selection(c, uid, pref=None, items=None, omit=(), *, ranking=None, day=None)
         for obj in items.values():
             if obj["topic"] != t or obj["id"] in omit:
                 continue
-            ok, reason, score = match(obj, pref, active)
+            ok, reason, score = ranking.match(obj, pref, active)
             if not ok:
                 reject[obj["id"]] = reason
                 continue
@@ -1395,7 +1450,7 @@ def summarize(item, uid=None, profile=""):
     if not _can_summarize(item):
         raise ValueError("缺少可用摘要")
     if uid is not None:
-        reader_profile = (profile or "").strip() or DEFAULT_PROFILE
+        reader_profile = (profile or "").strip() or (s.GENERAL_PROFILE if s.PERSONAL else DEFAULT_PROFILE)
         if item["type"] == "paper":
             prompt = (
                 f"读者研究方向：{reader_profile}\n"

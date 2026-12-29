@@ -1,4 +1,4 @@
-"""Offline attribution and failure checks for the two public research indexes."""
+"""Offline attribution and failure checks for the public research indexes."""
 
 import unittest
 from unittest.mock import patch
@@ -23,6 +23,36 @@ PAPER = f"""<p>[31] Authors. Paper. Journal (2024).
 
 @patch.object(research.sources, "fetch")
 class ResearchWechat(unittest.TestCase):
+    def test_jos_only_official_issue_titles_without_inventing_dates(self, get):
+        issue = f'<a href="{LINK}{7:022d}?scene=5">半导体学报(英文)2026年第11期目次</a>'
+        other = issue.replace(f"{7:022d}", f"{8:022d}").replace("11期", "10期")
+        outside = other.replace(f"{8:022d}", f"{9:022d}")
+        get.return_value = f"""
+          <h2 title="其他目录">其他目录</h2><div class="con-group-item">
+            <ul class="item-ul"><li>{outside}</li></ul></div>
+          <h2 title="JOS最新目次">JOS最新目次<span><a href="https://example.org">more</a></span></h2>
+          <div class="con-group-item ng-scope"><ul class="item-ul">
+            <li>{issue}</li><li>{other}</li><li>{issue}</li>
+            <li>{outside.replace("目次", "广告")}</li>
+            <li>{outside.replace("mp.weixin.qq.com", "example.org")}</li>
+            <li>{outside}{other}</li>
+          </ul></div>""".encode()
+        rows = research.fetch("jos-index")
+        self.assertNotIn("jos-index", research.NAMES)
+        get.assert_called_once_with("https://lab.semi.ac.cn/info/index.htm")
+        self.assertEqual([row["url"] for row in rows], [LINK + f"{n:022d}" for n in (7, 8)])
+        self.assertEqual(rows[0], dict(type="clue", topic="paper", source="半导体学报（目次）",
+                                       title="半导体学报(英文)2026年第11期目次", date="",
+                                       url=LINK + f"{7:022d}", evidence="半导体所官网期刊目录",
+                                       index_url=research.JOS))
+
+    def test_jos_does_not_fall_back_to_other_indexes(self, get):
+        get.side_effect = [TimeoutError(), PAPER.encode()]
+        for _ in range(2):
+            with self.assertRaisesRegex(ValueError, "暂无可核对"):
+                research.fetch("jos-index")
+        self.assertEqual(get.call_count, 2)
+
     def test_each_account_gets_only_its_own_link(self, get):
         data = {research.ABACUS: (news(4) + news(5, "npj计算材料学") + news(6, date="2026/02/30")).encode(),
                 research.XJTU: PAPER.encode()}

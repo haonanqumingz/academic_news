@@ -64,11 +64,27 @@ def _mask_key(key: str) -> str:
     return key[:4] + "…" + key[-4:]
 
 
+def _default_queries() -> list[str]:
+    # A new personal library sends only queries entered for the search service.
+    if s.PERSONAL:
+        if not s.DB.is_file():
+            return []
+        with s.db() as c:
+            if s.enabled(c, "topic_search"):
+                return []
+    return list(DEFAULT_QUERIES)
+
+
+def _queries(values) -> list[str]:
+    if isinstance(values, list):
+        cleaned = [str(q).strip()[:160] for q in values if str(q).strip()][:6]
+        if cleaned:
+            return cleaned
+    return _default_queries()
+
+
 def _normalize_config(raw: dict[str, Any] | None) -> dict[str, Any]:
     raw = raw if isinstance(raw, dict) else {}
-    queries = raw.get("queries")
-    if not isinstance(queries, list) or not queries:
-        queries = list(DEFAULT_QUERIES)
     days = max(1, min(14, int(raw.get("days") or 3)))
     enabled = bool(raw.get("enabled", True))
     engines: dict[str, dict[str, Any]] = {}
@@ -90,7 +106,7 @@ def _normalize_config(raw: dict[str, Any] | None) -> dict[str, Any]:
     return {
         "enabled": enabled,
         "days": days,
-        "queries": [str(q).strip()[:160] for q in queries if str(q).strip()][:6] or list(DEFAULT_QUERIES),
+        "queries": _queries(raw.get("queries")),
         "engines": engines,
         "updatedAt": int(raw.get("updatedAt") or 0),
     }
@@ -139,7 +155,7 @@ def public_config(uid: int) -> dict[str, Any]:
         "days": cfg["days"],
         "updatedAt": cfg["updatedAt"],
         "providers": PROVIDERS,
-        "defaultQueries": list(DEFAULT_QUERIES),
+        "defaultQueries": _default_queries(),
     }
 
 
@@ -185,16 +201,10 @@ def save_config(
             raise ValueError("请填写搜索 API Key")
         merged_engines[prov] = {"enabled": bool(enabled) and bool(key), "apiKey": key}
 
-    clean_queries = [
-        str(q).strip()[:160]
-        for q in (queries if queries is not None else existing["queries"])
-        if str(q).strip()
-    ][:6] or list(DEFAULT_QUERIES)
-
     record = {
         "enabled": bool(enabled),
         "days": max(1, min(14, int(days or 3))),
-        "queries": clean_queries,
+        "queries": _queries(queries if queries is not None else existing["queries"]),
         "engines": merged_engines,
         "updatedAt": int(time.time()),
     }
@@ -384,7 +394,7 @@ def search_for_user(uid: int, *, force: bool = False) -> int:
     """Run user's bilingual queries across enabled engines (smart EN->Tavily, ZH->Bocha when both enabled)."""
     cfg = load_config(uid)
     act = active_providers(cfg)
-    if not uid or not cfg or not act:
+    if not uid or not cfg or not act or not cfg["queries"]:
         return 0
     today = s.now().date().isoformat()
     cache_key = (int(uid), today)
@@ -430,7 +440,9 @@ def test_connection(uid: int, provider: str = "") -> dict[str, Any]:
         prov = act[0] if act else next((k for k in PROVIDERS if cfg["engines"][k]["apiKey"]), "")
     if prov not in PROVIDERS or not cfg["engines"][prov]["apiKey"]:
         raise ValueError(f"请先保存 {prov or '搜索引擎'} 的 API Key")
-    queries = cfg["queries"] or DEFAULT_QUERIES
+    queries = cfg["queries"]
+    if not queries:
+        raise ValueError("请先填写并保存联网检索词，再测试连接。")
     if prov == "bocha":
         q = next((x for x in queries if _HAS_CJK.search(x)), queries[0])
     else:

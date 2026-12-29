@@ -11,7 +11,7 @@ try {
     $version = (Get-Item -LiteralPath 'dist\LabBrief.exe').VersionInfo.ProductVersion
     if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Missing or invalid LabBrief version.' }
     $zip = Join-Path $PSScriptRoot "dist\LabBrief-$version-windows-x64.zip"
-    Compress-Archive -LiteralPath @('dist\LabBrief.exe', 'docs\Windows-Readme.txt') -DestinationPath $zip -Force
+    Compress-Archive -LiteralPath @('dist\LabBrief.exe', 'docs\Quickstart.pdf', 'docs\Windows-Readme.txt') -DestinationPath $zip -Force
     Get-Item -LiteralPath $zip
 }
 finally {

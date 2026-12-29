@@ -1,0 +1,221 @@
+/* Desktop navigation shares a baseline with search. Smaller screens use the drawer. */
+.personal .masthead .brand-btn { flex-shrink: 0; gap: 9px; }
+.personal .masthead .brand-name { font-size: 23px; letter-spacing: .06em; }
+.personal .brand-edition {
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1;
+  padding: 3px 0 3px 10px;
+  border-left: 1px solid var(--rule);
+  white-space: nowrap;
+}
+.personal .masthead .search-box { padding-inline: 12px; }
+.personal .search-box input { min-width: 0; font-size: 14px; }
+.personal .masthead .utility-actions .btn { min-height: 38px; padding-inline: 15px; }
+.personal .edition-id h1 { letter-spacing: .015em; font-size: clamp(25px, 2.5vw, 30px); }
+.personal .edition-meta { font-size: 13px; letter-spacing: .015em; }
+.personal .edition-head { padding-block: 0 17px; margin-bottom: 18px; }
+@media (min-width: 861px) {
+  .personal .masthead-top {
+    min-height: 72px;
+    gap: clamp(18px, 3vw, 42px);
+    padding-block: 0;
+  }
+  .personal .masthead-nav {
+    border: 0;
+    align-self: stretch;
+    justify-content: flex-start;
+    gap: clamp(18px, 2vw, 28px);
+  }
+  .personal .masthead .nav-group { gap: inherit; align-self: stretch; align-items: stretch; }
+  .personal .nav-tab {
+    font-size: 14px;
+    min-height: 44px;
+    padding: 0;
+    letter-spacing: 0;
+    font-weight: 500;
+  }
+  .personal .nav-tab.active { font-weight: 650; }
+  .personal .nav-tab.active::after { bottom: -1px; left: 2px; right: 2px; height: 3px; }
+  .personal .masthead-right { gap: 12px; }
+  .personal .masthead .search-box { flex-basis: 304px; min-width: 0; }
+  .personal .settings-nav { top: 100px; }
+  .personal #wxPosts { scroll-margin-top: 87px; }
+}
+@media (min-width: 861px) and (max-width: 1100px) {
+  .personal .masthead .brand-edition,
+  .personal .masthead .search-box kbd { display: none; }
+  .personal .masthead-top, .personal .masthead-nav { gap: 18px; }
+  .personal .masthead .nav-tab { gap: 5px; }
+}
+@media (min-width: 861px) and (max-width: 955px) {
+  .personal .nav-tab svg { display: none; }
+}
+@media (max-width: 860px) {
+  .personal .masthead-top { row-gap: 10px; }
+  .personal .masthead .brand-name { font-size: 20px; }
+  .personal .masthead .utility-actions .btn span { display: inline; }
+  .personal .masthead .search-box { height: 42px; }
+}
+@media (max-width: 370px) {
+  .personal .brand-edition { display: none; }
+}
+
+/* WeChat subscription management */
+.settings-body:has(.wx-subscriptions) .page-head-tools .btn { min-height: 42px; }
+.settings-body .wr-panel { gap: 10px 22px; padding-block: 17px; }
+.wr-info { min-width: 0; flex: 1 1 300px; }
+.wr-panel .row { gap: 10px; }
+.wr-panel .fine { margin: 4px 0 0; line-height: 1.6; }
+.wr-panel .text-link { color: var(--muted); font-size: 13px; }
+.wr-panel button { min-height: 40px; }
+.wr-panel .text-link:hover { color: var(--accent); }
+.personal .wx-subscriptions .sheet-head { margin-bottom: 4px; }
+.personal .wx-subscriptions .source { gap: 8px 20px; padding-block: 15px; }
+.personal .wx-subscriptions .source > div:first-child .text-link { font-size: 16px; color: var(--ink); font-weight: 650; }
+.personal .wx-subscriptions .source > div:first-child .text-link:hover { color: var(--accent); }
+.personal .wx-subscriptions .source p { margin-top: 5px; font-size: 13px; }
+.personal .wx-subscriptions .source .row { gap: 15px; }
+.personal .wx-subscriptions .source .row .text-link { color: var(--muted); font-size: 13px; }
+.personal .wx-subscriptions .source .row .text-link:hover { color: var(--accent); }
+.wx-subscriptions .subscription-how {
+  margin-top: 0;
+  padding-top: 14px;
+}
+.wx-subscriptions .subscription-how summary { font-size: 14px; font-weight: 500; }
+.wx-subscriptions .subscription-how li { line-height: 1.8; }
+#wxPosts .topic-tabs { border-radius: 10px; background: var(--wash); padding: 3px; gap: 2px; }
+#wxPosts .topic-tab { padding: 7px 12px; border-radius: 8px; }
+#wxPosts .topic-tab.active {
+  color: var(--accent);
+  font-weight: 600;
+  background: var(--surface);
+  box-shadow: var(--shadow-xs);
+}
+#wxPosts .empty .empty-mark { display: none; }
+.wx-post-info { gap: 6px 18px; }
+.wx-post-info .fine { flex: 1 1 240px; margin: 0; }
+.wx-post-info .text-link { font-size: 13px; }
+.wx-collect { background: var(--paper); padding: 10px 14px; font-size: 14px; border-radius: var(--r); }
+.wx-collect .btn { color: var(--accent); }
+
+/* The finder is a native dialog outside .personal. */
+dialog:has(.wx-finder) { width: min(536px, 94vw); border-radius: 17px; }
+dialog:has(.wx-finder) .modal-head {
+  border: 0;
+  align-items: center;
+  padding: 17px 18px 12px 26px;
+}
+dialog:has(.wx-finder) .modal-head h2 {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  font: 650 21px/1.45 var(--font-serif);
+}
+dialog:has(.wx-finder) .modal-head h2 svg {
+  width: 36px;
+  height: 36px;
+  padding: 8px;
+  border-radius: 11px;
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+dialog:has(.wx-finder) .modal-head .icon-btn { width: 44px; height: 44px; }
+dialog:has(.wx-finder) .modal-body { padding: 2px 26px 18px; }
+.wx-finder {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.wx-finder > div:empty { display: none; }
+.wx-methods {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  padding: 4px;
+  gap: 4px;
+  border-radius: 12px;
+  background: var(--wash);
+}
+.wx-methods button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  font-size: 14px;
+  min-height: 42px;
+  padding: 0 4px;
+  color: var(--ink-2);
+  border-radius: 9px;
+}
+.wx-methods button[aria-pressed="true"] {
+  background: var(--surface);
+  box-shadow: 0 1px 4px rgba(28,27,24,.1);
+  color: var(--accent);
+  font-weight: 650;
+}
+.wx-methods button:hover { color: var(--accent-hover); }
+.wx-methods svg { width: 17px; height: 17px; }
+.wx-input { position: relative; margin-top: 6px; }
+.wx-glyph { position: absolute; left: 15px; inset-block: 0; display: flex; align-items: center; color: var(--muted); pointer-events: none; }
+.wx-glyph svg { width: 19px; height: 19px; }
+.wx-finder input.wx-query {
+  width: 100%;
+  background: var(--surface);
+  font-size: 15px;
+  padding: 12px 12px 12px 44px;
+  border-radius: 10px;
+  min-height: 48px;
+}
+.wx-input:focus-within .wx-glyph { color: var(--accent); }
+.wx-hint, .wx-count { font-size: 13px; color: var(--muted); line-height: 1.65; margin: 0; }
+.wx-notice, .wx-missing { border-radius: 9px; font-size: 14px; line-height: 1.7; padding: 12px 14px; background: var(--paper); }
+.wx-notice { color: var(--c-paper); }
+.wx-missing p { margin: 0 0 6px; }
+.wx-missing, .wx-candidate strong { overflow-wrap: anywhere; }
+.wx-missing .row { gap: 16px; }
+.wx-directory:not([hidden]) {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  border-top: 1px solid var(--rule-soft);
+  padding-top: 11px;
+  margin-top: 3px;
+}
+.wx-directory .text-link, .wx-missing .text-link { font-size: 13px; min-height: 32px; }
+.wx-result {
+  padding-block: 12px;
+  border-bottom: 1px solid var(--rule-soft);
+  font-size: 15px;
+  gap: 12px;
+}
+.wx-result:last-child { border: 0; }
+.wx-candidate { min-width: 0; display: flex; align-items: center; gap: 4px 10px; flex-wrap: wrap; }
+.wx-result > .tag, .wx-result .btn { flex: none; }
+.wx-result .btn:is([data-wx-follow], [data-wr-follow]) {
+  background: transparent;
+  border-color: var(--accent-border);
+  box-shadow: none;
+  color: var(--accent);
+}
+.wx-result .btn:is([data-wx-follow], [data-wr-follow]):hover { background: var(--accent-soft); }
+.wx-matches:has(.wx-candidate) { max-height: min(350px, 40dvh); overflow-y: auto; padding-right: 7px; }
+.wx-finder .wx-tips { font-size: 13px; line-height: 1.7; color: var(--muted); }
+.wx-finder .wx-tips summary { cursor: pointer; font-weight: 500; color: var(--c-paper); }
+.wx-finder .wx-tips p { margin: 7px 0; }
+.wx-result .btn { padding: 7px 18px; }
+.wx-matches > .text-link { margin-top: 10px; }
+.wx-bookmark input { min-width: 0; flex: 1 1 200px; }
+@media (max-width: 560px) {
+  dialog:has(.wx-finder) .modal-head { padding: 12px 10px 10px 16px; }
+  dialog:has(.wx-finder) .modal-body { padding: 2px 16px 14px; }
+  #wxPosts .topic-tab { font-size: 13px; min-height: 42px; padding-inline: 8px; }
+  .wx-methods button { font-size: 13px; gap: 4px; min-height: 44px; }
+  .wx-finder .btn, .wx-finder .text-link { min-height: 44px; }
+  .wx-finder input.wx-query { font-size: 16px; }
+  .wx-bookmark .btn { width: 100%; }
+}
+@media (max-width: 430px) {
+  .wx-methods svg { display: none; }
+}

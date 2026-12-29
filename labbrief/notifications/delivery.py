@@ -5,10 +5,12 @@ import datetime as dt
 import json
 import logging
 import os
+from threading import Event
 
 import mobile_push
-from labbrief import editions, store as s
-from labbrief.recommendations import editor
+from labbrief import editions, personal_backup, store as s
+from labbrief.feeds import github_digest
+from labbrief.recommendations import discovery, editor
 
 log = logging.getLogger("uvicorn.error")
 LIMIT = 3600  # conservative local budget including the prefix, in UTF-8 bytes
@@ -159,7 +161,10 @@ def plan(c, uid, kind, at, *, catchup=False):
                 omit.update(covered)
         items = editor.selection(c, uid, pref, omit=omit, day=at.date())[0]
         if s.PERSONAL and not items:
-            # Leave today open for a later successful sync on an empty or offline installation.
+            # No empty edition. A later paper sync may still populate the desktop,
+            # while an opted-in GitHub update can use today's single mobile claim.
+            if mobile_push.github_pending(c, date):
+                mobile_push.queue_daily(c, date)
             return []
     cur = editor.get_curation(c, uid, date) if (uid and kind == "daily") else None
     dedupe_note = cur["dedupe_note"] if cur else ""
@@ -178,7 +183,8 @@ def plan(c, uid, kind, at, *, catchup=False):
     )
     if kind == "daily" and items:
         editor.record_memory(c, uid, items, period=date)
-        if s.PERSONAL and uid == 1 and any(s.reading_paper(item) for item in items):
+        if s.PERSONAL and uid == 1 and (any(s.reading_paper(item) for item in items)
+                                       or mobile_push.github_pending(c, date)):
             mobile_push.queue_daily(c, date)
     cards = bool(uid and kind == "daily" and pref["cards"] and outbound and s.enabled(c, "favorites"))
     parts = list(
@@ -329,8 +335,8 @@ async def deliver(uid, kind, at, transport):
                 "UPDATE deliveries SET state=?,updated=? WHERE uid=? AND period=? AND kind=? AND part=?",
                 (state, s.stamp(), *key),
             )
-    if s.PERSONAL and uid == 1 and kind == "daily" and parts:
-        await asyncio.to_thread(mobile_push.auto_daily, at.date().isoformat())
+    if s.PERSONAL and uid == 1 and kind == "daily":
+        await asyncio.to_thread(mobile_push.resume_pending, at)
 
 
 async def tick(at, transport=None):
@@ -363,9 +369,38 @@ async def tick(at, transport=None):
         ]
         await asyncio.gather(*(dispatch(i, kind) for i in independent))
         await asyncio.gather(*(dispatch(i, kind) for i in recipients if i not in independent))
+    if s.PERSONAL:
+        await asyncio.to_thread(mobile_push.auto_weekly, at)
+
+
+def _start_github():
+    detached = Event()
+
+    def collect():
+        try:
+            github_digest.refresh()
+            # After a late wake a slow, otherwise standalone GitHub update
+            # must not wait for tomorrow. The normal schedule and claim still apply.
+            if detached.is_set() and not editor.lock.locked():
+                catch_up()
+        except Exception as exc:
+            log.warning("GitHub collection incomplete (%s)", type(exc).__name__)
+
+    job = asyncio.get_running_loop().run_in_executor(None, collect)
+    personal_backup.track(job)
+    return job, detached
+
+
+async def _wait_github(job):
+    # A slow project feed can finish in the background without holding up papers.
+    future, detached = job
+    _, pending = await asyncio.wait({future}, timeout=2)
+    if pending:
+        detached.set()
 
 
 async def refresh():
+    github = _start_github() if s.PERSONAL else None
     try:
         if not await asyncio.to_thread(editor.refresh):
             return  # The active collection owns catch-up.
@@ -375,29 +410,50 @@ async def refresh():
     if s.PERSONAL:
         # A failed optional analysis must not prevent a local daily edition.
         try:
+            await _wait_github(github)
             await asyncio.to_thread(catch_up)
         except Exception as exc:
             log.warning("Personal catch-up interrupted (%s)", type(exc).__name__)
 
 
+def _collection_window(at, time):
+    """Today's issue, or tomorrow's once its pre-midnight collection starts."""
+    day = dt.timedelta(days=1)
+    scheduled = dt.datetime.combine(at.date(), dt.time.fromisoformat(time), tzinfo=at.tzinfo)
+    if at >= scheduled + day - dt.timedelta(minutes=30):
+        scheduled += day
+    first = scheduled - dt.timedelta(minutes=30)
+    retry = scheduled - dt.timedelta(minutes=10)
+    late = scheduled + dt.timedelta(hours=1)
+    if late.date() > at.date():
+        late -= day
+    # The primary sync may have been yesterday. A previous evening's
+    # follow-up is only relevant if it actually crossed into today.
+    slots = [first]
+    if late.date() == at.date():
+        slots.append(late)
+    cutoff = max((slot for slot in slots if slot <= at), default=None)
+    return scheduled, first, retry, cutoff
+
+
 def retry_morning_sources(at):
-    """One retry for failed 07:30 paper feeds, including a wake before the digest."""
-    clock = at.strftime("%H:%M")
-    if not s.PERSONAL or not "07:50" <= clock < "09:00":
+    """One retry for active paper feeds that failed before the retry slot."""
+    if not s.PERSONAL:
         return
-    date = at.date().isoformat()
     with s.db() as c:
         prefs = s.rules(c, 1)
-        if not prefs["daily"] or clock >= prefs["time"] or not prefs["topics"]["paper"]["enabled"]:
+        scheduled, first, retry, _ = _collection_window(at, prefs["time"])
+        if not (prefs["daily"] and prefs["topics"]["paper"]["enabled"] and retry <= at < scheduled):
             return
-        active = s.modules(c)
+        selected = s.collection_sources(c)
         failed = [
             code for (code,) in c.execute(
                 "SELECT code FROM health WHERE error IS NOT NULL AND attempted>=? AND attempted<?",
-                (date + "T07:30", date + "T07:50"),
+                (first.strftime("%Y-%m-%dT%H:%M"), retry.strftime("%Y-%m-%dT%H:%M")),
             )
-            if code in s.SOURCES and active.get(code) and active.get("paper")
-            and s.SOURCES[code][1] == "paper" and s.SOURCES[code][3] != "wechat"
+            if (code in selected and selected[code][1] == "paper" and selected[code][3] != "wechat")
+            or (code == discovery.CODE and s.enabled(c, "openalex")
+                and (prefs.get("track_citations") or prefs.get("find_similar")))
         ]
     if failed:
         editor.refresh(failed)
@@ -426,6 +482,8 @@ def catch_up(at=None):
         mobile_push.auto_daily(at.date().isoformat())
     elif s.PERSONAL:
         mobile_push.resume_pending(at)
+    if s.PERSONAL:
+        mobile_push.auto_weekly(at)
 
 
 async def resume_demo(at):
@@ -433,19 +491,17 @@ async def resume_demo(at):
         return
     # On a cold start after the morning collection window, try the public
     # sources first. Reopening an already refreshed app shouldn't fetch again.
-    clock = at.strftime("%H:%M")
     with s.db() as c:
-        active = s.modules(c)
+        selected = s.collection_sources(c)
         stamps = dict(c.execute("SELECT code,attempted FROM health"))
-        awaiting_daily = (s.PERSONAL and clock >= "07:30" and s.rules(c, 1)["daily"]
-                          and not editions.recorded(c, 1, at.date().isoformat(), "daily"))
-    cutoff = at.date().isoformat() + ("T09:00" if clock >= "09:00" else "T07:30")
-    behind = any(
-        active[code] and active[topic] and (stamps.get(code) or "") < cutoff
-        for code, (_, topic, _, _) in s.SOURCES.items()
-    )
+        prefs = s.rules(c, 1) if s.PERSONAL else None
+        scheduled, first, _, slot = _collection_window(at, prefs["time"] if prefs else "08:00")
+        awaiting_daily = (s.PERSONAL and at >= first and prefs["daily"]
+                          and not editions.recorded(c, 1, scheduled.date().isoformat(), "daily"))
+    cutoff = slot.strftime("%Y-%m-%dT%H:%M") if slot else None
+    behind = cutoff and any((stamps.get(code) or "") < cutoff for code in selected)
     # A new personal installation starts offline until the user syncs or a scheduled slot arrives.
-    if clock >= "07:30" and behind and (not s.PERSONAL or stamps or clock in ("07:30", "09:00")):
+    if behind and (not s.PERSONAL or stamps or at == slot or any(v[1] == "paper" for v in selected.values())):
         await refresh()
     elif s.PERSONAL:
         # A shutdown after the journal collection can leave just the
@@ -453,7 +509,11 @@ async def resume_demo(at):
         if awaiting_daily and not editor.lock.locked():
             from labbrief.feeds import wxfeeds
 
+            github = _start_github()
             await asyncio.to_thread(wxfeeds.refresh_all, since=cutoff)
+            await _wait_github(github)
+        elif at.time() >= dt.time(7, 30):
+            await _wait_github(_start_github())
         await asyncio.to_thread(retry_morning_sources, at)
     await asyncio.to_thread(catch_up, at)
     await tick(at)
@@ -466,6 +526,13 @@ async def _scheduled_tick(at, collection):
     await tick(at)
 
 
+async def _library_tick():
+    try:
+        await asyncio.to_thread(mobile_push.auto_library)
+    except Exception as exc:
+        log.warning("Library guide interrupted (%s)", type(exc).__name__)
+
+
 async def worker():
     with s.db() as c:
         c.execute("UPDATE deliveries SET state='uncertain' WHERE state='sending'")
@@ -475,6 +542,9 @@ async def worker():
     collection = None
     try:
         while True:
+            if s.PERSONAL and personal_backup.restoring:
+                await asyncio.sleep(0.25)
+                continue
             at = s.now().replace(second=0, microsecond=0)
             if at != last:
                 missed = last is None or at - last > dt.timedelta(minutes=1)
@@ -485,15 +555,26 @@ async def worker():
                         collection = work[0]
                 else:
                     work = []
-                    if at.strftime("%H:%M") in ("07:30", "09:00"):
+                    time = "08:00"
+                    if s.PERSONAL:
+                        with s.db() as c:
+                            time = s.rules(c, 1)["time"]
+                    _, _, retry, slot = _collection_window(at, time)
+                    if at == slot:
                         collection = asyncio.create_task(refresh())
                         work.append(collection)
-                    elif s.PERSONAL and at.strftime("%H:%M") == "07:50":
+                    elif s.PERSONAL and at.time() == dt.time(7, 30):
+                        _start_github()
+                    elif s.PERSONAL and at == retry:
                         collection = asyncio.create_task(asyncio.to_thread(retry_morning_sources, at))
                         work.append(collection)
                     work.append(asyncio.create_task(_scheduled_tick(at, collection if s.PERSONAL else None)))
+                if s.PERSONAL:
+                    work.append(asyncio.create_task(_library_tick()))
                 for job in work:
                     jobs.add(job)
+                    if s.PERSONAL:
+                        personal_backup.track(job)
                     job.add_done_callback(jobs.discard)
             await asyncio.sleep(5)
     finally:

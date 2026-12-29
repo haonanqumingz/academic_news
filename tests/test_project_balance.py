@@ -55,6 +55,20 @@ class ProjectBalanceTest(unittest.TestCase):
                          [(p["score"], p["reason"]) for p in pool])
         return selected
 
+    def test_shared_zotero_topic_does_not_move_a_lone_method_above_project_evidence(self):
+        self.c.execute("UPDATE research_projects SET terms=? WHERE id=1", (s.pack(["battery", "diffusion"]),))
+        self.c.execute("UPDATE research_projects SET terms=? WHERE id=2", (s.pack(["catalyst", "reaction"]),))
+        lone = self.paper(1, "Machine learning for battery production")
+        strong = self.paper(1, "Machine learning for battery diffusion")
+        explicit = self.paper(1, "Machine learning for battery screening")
+        self.c.execute("INSERT INTO paper_projects(doc,project) VALUES(?,1)", (explicit,))
+        profile = dict(terms=[{"name": "machine learning", "count": 5}])
+        docs = s.visible(self.c, 1)
+        groups = editor.Ranking(self.c, 1, docs).groups
+        scores = editor.learning_signals(self.c, 1, docs, profile, groups=groups)
+        self.assertEqual([scores[x][0] for x in (lone, strong, explicit)], [0.5, 2, 2])
+        self.assertNotIn(lone, groups.related)
+
     def test_old_projects_keep_their_terms_and_default_order_after_migration(self):
         rows = self.c.execute("SELECT id,name,terms,weight FROM research_projects ORDER BY id")
         self.assertEqual([tuple(row) for row in rows],

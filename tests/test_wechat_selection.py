@@ -22,14 +22,17 @@ class WeChatSelection(unittest.TestCase):
         stack.enter_context(patch("socket.socket.connect", side_effect=AssertionError("offline")))
         s.init()
         self.c = stack.enter_context(s.db())
+        # Exercise legacy built-in sources regardless of a new profile's defaults.
+        self.c.execute("DELETE FROM switches WHERE code='topic_search'")
+        self.c.execute("UPDATE switches SET enabled=1 WHERE code IN ('wxmat','wxmse','npj')")
         self.today = s.now().date()
         self.pref = s.rules(self.c, 1)
         self.topic = self.pref["topics"]["paper"]
-        self.topic.update(clues=True, any=["界面热导", "TBC", "SiC"], limit=5)
+        self.topic.update(clues=True, any=["SiC"], limit=5)
         self.serial = 0
 
-    def paper(self, number=0):
-        obj = dict(type="paper", title=f"SiC study {number}", date=self.today.isoformat(),
+    def paper(self, number=0, title="SiC study"):
+        obj = dict(type="paper", title=f"{title} {number}", date=self.today.isoformat(),
                    doi=f"10.1234/test{number}", source="Test Journal")
         return s.put(self.c, obj, 0, "npj")
 
@@ -44,7 +47,9 @@ class WeChatSelection(unittest.TestCase):
         return [x["id"] for x in editor.selection(self.c, 1, self.pref, **options)[0]]
 
     def test_separate_slots_preferring_distinct_accounts(self):
-        papers = [self.paper(i) for i in range(5)]
+        self.topic["any"] = ["界面热导", "TBC", "SiC"]
+        papers = [self.paper(i, "SiC thermal boundary conductance") for i in range(5)]
+        self.article("SiC 色心", "wxmse")
         alternate = self.article("界面热导研究")
         first = self.article("碳化硅的热边界热导")
         second = self.article("界面测量", "wxmse", excerpt="Thermal boundary conductance", evidence="订阅描述")
@@ -62,7 +67,7 @@ class WeChatSelection(unittest.TestCase):
         from labbrief.feeds import wxfeeds
 
         self.topic["any"] = ["SiC", "thermal management of power devices"]
-        self.paper()
+        self.paper(title="SiC thermal management of power devices")
         link = "https://mp.weixin.qq.com/s/" + "a" * 22
         doc = self.article("金刚石薄膜生长", url=link + "?scene=2", excerpt="功率器件封装热沉")
         saved = s.visible(self.c, 1)[doc]
@@ -116,7 +121,43 @@ class WeChatSelection(unittest.TestCase):
         self.article("SiC 界面热导分析", date="2026-02-31")
         self.article("碳化硅界面热导", summary="SiC")
         self.article("SiC 界面热导综述", excerpt="含广告")
-        self.assertEqual(self.picks(), [paper, first, other])
+        # With SiC as the only subscription, equally relevant posts sort by date.
+        self.assertEqual(self.picks(), [paper, other, first])
+
+    def test_explicit_post_votes_rank_only_matched_topics_and_never_papers(self):
+        self.topic["any"] = ["galaxy evolution", "urban ecology", "protein folding"]
+        paper = self.paper(title="Urban ecology")
+        dislike = self.article("Urban ecology digest", age=8)
+        like = self.article("Galaxy evolution digest", age=8)
+        positive = self.article("Galaxy evolution simulations", age=2)
+        neutral = self.article("Protein folding structures", age=1)
+        negative = self.article("Urban ecology study")
+        items = s.visible(self.c, 1)
+        self.assertEqual(self.picks(items=items), [paper, negative, neutral])
+        items[like]["wxVote"] = 1
+        items[dislike]["wxVote"] = -1
+        rows = editor.selection(self.c, 1, self.pref, items=items)[0]
+        self.assertEqual([x["id"] for x in rows], [paper, positive, neutral])
+        self.assertEqual([x["score"] for x in rows], [2, 2.5, 2])
+        self.assertIn("同主题推文获好评", rows[1]["reason"])
+        self.topic["exclude"] = ["simulations"]
+        self.assertEqual(self.picks(items=items), [paper, neutral, negative])
+        items[like]["wxVote"] = items[dislike]["wxVote"] = 0
+        self.assertEqual(self.picks(items=items), [paper, negative, neutral])
+
+    def test_negative_vote_excludes_duplicate_links_and_not_the_whole_source(self):
+        paper = self.paper()
+        link = "https://mp.weixin.qq.com/s/" + "Z" * 22
+        hidden = self.article("SiC 研究", url=link + "?scene=1")
+        self.article("SiC 研究进展", url=link + "?scene=2")
+        self.article("SiC 研究！", "wxmse")
+        kept = self.article("SiC 计算方法")
+        items = s.visible(self.c, 1)
+        items[hidden]["wxVote"] = -1
+        rows, rejected = editor.selection(self.c, 1, self.pref, items=items)
+        self.assertEqual([x["id"] for x in rows], [paper, kept])
+        self.assertEqual(rows[-1]["score"], 2)
+        self.assertIn("不感兴趣", rejected[hidden])
 
     def test_canonical_link_title_and_recent_repost_deduplication(self):
         paper = self.paper()

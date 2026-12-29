@@ -121,6 +121,7 @@ class Recommendations(unittest.IsolatedAsyncioTestCase):
         await self.apply_profile()
         with s.db() as c:
             self.rules["smart_curate"] = True
+            self.rules["topics"]["paper"]["limit"] = 2
             s.save_rules(c, 1, self.rules)
         reply = json.dumps({"picked": [{"id": 2}, {"id": 1}]})
         with (
@@ -185,6 +186,7 @@ class Recommendations(unittest.IsolatedAsyncioTestCase):
     async def test_dismissal_filters_cached_ai_and_keeps_feedback_private(self):
         with s.db() as c:
             self.rules["smart_curate"] = True
+            self.rules["topics"]["paper"]["limit"] = 2
             s.save_rules(c, 1, self.rules)
             s.mark_reading(c, 1, 4, "read")
             s.rate_paper(c, 1, 4, 1)

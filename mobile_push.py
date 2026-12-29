@@ -16,7 +16,8 @@ from urllib.parse import quote, urlencode
 
 import labris
 from labbrief import config_storage, editions, store as s
-from labbrief.notifications import daily_guides, mobile_digest, mobile_evidence, mobile_review
+from labbrief.feeds import github_digest
+from labbrief.notifications import daily_guides, mobile_digest, mobile_evidence, mobile_review, post_guides
 
 _SENDKEY = re.compile(r"SCT[A-Za-z0-9_-]{1,253}")
 _PUBLIC_URL = re.compile(
@@ -31,6 +32,8 @@ _RESULTS = {
 }
 _FORMATS = ("links", "digest", "review", "deepseek")
 _review_lock = Lock()
+_weekly_lock = Lock()
+_automatic_batch = set()
 _translating = None
 
 
@@ -67,6 +70,15 @@ def _posts_enabled(*, subscriptions=False):
         return False
 
 
+def _guides_enabled():
+    try:
+        cfg = config_storage.read(_path()) or {}
+        return (cfg.get("enabled") is True and cfg.get("format") == "deepseek"
+                and cfg.get("wechatPosts") is True and cfg.get("wechatGuides") is True)
+    except Exception:
+        return False
+
+
 @contextmanager
 def _history():
     try:
@@ -83,6 +95,7 @@ def public_config():
         return result
     result["format"] = mode
     result["wechatPosts"] = _posts_enabled()
+    result["wechatGuides"] = _guides_enabled()
     result["wechatSubscriptions"] = _posts_enabled(subscriptions=True)
     if mode == "deepseek":
         harness = Path(os.environ.get("APPDATA", "")) / "npm/node_modules/@deepseek-ai/dsh/package.json"
@@ -125,10 +138,13 @@ def _cancel_pending(c):
                  SELECT 1 FROM mobile_push_history h WHERE h.date=mobile_outbox.date AND h.daily=1)""")
 
 
-def configure(sendkey: str, enabled: bool, mode="links", wechat_posts=False, wechat_subscriptions=False):
+def configure(sendkey: str, enabled: bool, mode="links", wechat_posts=False, wechat_subscriptions=False,
+              wechat_guides=False):
     path = _path()
     if (not isinstance(sendkey, str) or not isinstance(enabled, bool) or mode not in _FORMATS
             or not isinstance(wechat_posts, bool) or not isinstance(wechat_subscriptions, bool)
+            or not isinstance(wechat_guides, bool)
+            or (wechat_guides and not (enabled and mode == "deepseek" and wechat_posts))
             or (wechat_subscriptions and not wechat_posts)):
         raise ValueError("微信推送配置格式不正确。")
     key = sendkey.strip() or _settings()[0]
@@ -140,7 +156,8 @@ def configure(sendkey: str, enabled: bool, mode="links", wechat_posts=False, wec
         if _preferences() != (key, enabled, mode):
             _cancel_pending(c)
         config_storage.write(path, {"sendkey": key, "enabled": enabled, "format": mode,
-                                    "wechatPosts": wechat_posts, "wechatSubscriptions": wechat_subscriptions})
+                                    "wechatPosts": wechat_posts, "wechatSubscriptions": wechat_subscriptions,
+                                    **({"wechatGuides": True} if wechat_guides else {})})
     return public_config()
 
 
@@ -160,13 +177,23 @@ def _link(item):
     return url if _PUBLIC_URL.fullmatch(url) else ""
 
 
-def _papers(c, day, key):
+def github_pending(c, day):
+    """An optional source failure must never prevent the paper digest."""
+    try:
+        return github_digest.has_mobile(c, day)
+    except (sqlite3.Error, ValueError, TypeError, KeyError):
+        return False
+
+
+def _papers(c, day, key, *, automatic=False):
     row = c.execute(
         "SELECT entries FROM editions WHERE uid=1 AND kind='daily' AND period=?", (day,)
     ).fetchone()
+    papers = mobile_evidence.public_papers(c, json.loads(row[0]), key, _link, recheck=automatic) if row else []
+    if automatic and not papers and github_pending(c, day):
+        return []
     if not row:
         raise ValueError("今天还没有生成个人晨报。")
-    papers = mobile_evidence.public_papers(c, json.loads(row[0]), key, _link)
     if not papers:
         raise ValueError("今天的晨报没有带公开来源的可推送论文。")
     return papers
@@ -227,8 +254,10 @@ def queue_daily(c, day):
     if not s.PERSONAL or not prefs[0] or not prefs[1] or day != s.now().date().isoformat():
         return
     c.execute("DELETE FROM mobile_outbox WHERE date<?", (day,))
-    c.execute("INSERT OR IGNORE INTO mobile_outbox(date,authorization,due) VALUES(?,?,?)",
-              (day, _authorization(day, prefs), s.stamp()))
+    c.execute("""INSERT OR IGNORE INTO mobile_outbox(date,authorization,due)
+                 SELECT ?,?,? WHERE NOT EXISTS (
+                     SELECT 1 FROM mobile_push_history WHERE date=? AND daily=1)""",
+              (day, _authorization(day, prefs), s.stamp(), day))
 
 
 def _check_authorization(day, prefs):
@@ -248,6 +277,190 @@ def _deepseek_notes(missing, saved):
         for doc, note in result.get("papers", {}).items():
             notes[doc] = {**saved.get(doc, {}), **note}
     return notes
+
+
+def _library_papers(c, items):
+    return mobile_evidence.public_papers(c, items, _preferences()[0], _link, include_read=True)
+
+
+def auto_guide_status(c):
+    config = c.execute("SELECT enabled,revision FROM library_auto WHERE id=1").fetchone()
+    enabled = bool(config and config[0])
+    pending = failed = 0
+    if enabled:
+        for content, state in c.execute("SELECT content,state FROM library_jobs"):
+            if state == "waiting":
+                pending += 1
+            elif content not in _automatic_batch:
+                failed += 1
+    return dict(enabled=enabled, pending=pending, running=enabled and bool(_automatic_batch),
+                failed=failed, revision=config[1] if config else 0)
+
+
+def configure_auto_guides(enabled):
+    if not s.PERSONAL or type(enabled) is not bool:
+        raise ValueError("仅限个人版设置自动导读。")
+    with s.db() as c:
+        c.execute("BEGIN IMMEDIATE")
+        previous = auto_guide_status(c)
+        if enabled == previous["enabled"]:
+            return previous
+        if enabled:
+            # Reindex previously verified translations before metadata changes.
+            papers = _library_papers(c, s.visible(c, 1).values())
+            daily_guides.save(c, None, papers, daily_guides.load(c, None, papers))
+        c.execute("DELETE FROM library_jobs WHERE state='waiting'")
+        c.execute("""INSERT OR REPLACE INTO library_auto VALUES(
+                     1,?,(SELECT coalesce(max(id),0) FROM docs),?)""", (enabled, previous["revision"] + 1))
+        return auto_guide_status(c)
+
+
+def _relevant_papers(c, ids):
+    from labbrief.recommendations import editor, research_projects
+
+    docs = s.visible(c, 1)
+    candidates = {doc: docs[doc] for doc in ids if doc in docs and s.reading_paper(docs[doc])}
+    prefs, active = s.rules(c, 1), s.modules(c)
+    focused = research_projects.Groups(c, candidates).focused
+    selected = [item for doc, item in candidates.items()
+                if editor.match(item, prefs, active, project=doc in focused)[0]]
+    return mobile_evidence.public_papers(c, selected, _preferences()[0], _link, recheck=True, limit=False)
+
+
+def _claim_library_batch(c):
+    c.execute("BEGIN IMMEDIATE")
+    config = c.execute("SELECT last_doc,revision FROM library_auto WHERE id=1 AND enabled").fetchone()
+    if not config or not c.execute("SELECT 1 FROM users WHERE id=1 AND active").fetchone():
+        return [], None
+    queued = [row[0] for row in c.execute("SELECT doc FROM library_jobs WHERE state='waiting' ORDER BY doc")]
+    new = [r[0] for r in c.execute("SELECT id FROM docs WHERE id>? ORDER BY id", (config[0],))]
+    if not new and not queued:
+        return [], None
+    # Let the morning edition claim its papers first. A model request can take
+    # up to 120 seconds, and the shared lock must be free at delivery time.
+    now = s.now()
+    scheduled = dt.datetime.combine(now.date(), dt.time.fromisoformat(s.rules(c, 1)["time"]), tzinfo=now.tzinfo)
+    if ((scheduled - now.replace(second=0, microsecond=0)) % dt.timedelta(days=1) <= dt.timedelta(minutes=3)
+            or c.execute("SELECT 1 FROM mobile_outbox WHERE date=? AND due<>''", (now.date().isoformat(),)).fetchone()):
+        return [], None
+    papers = _relevant_papers(c, [*queued, *new])
+    saved = daily_guides.load(c, None, papers)
+    c.execute("DELETE FROM library_jobs WHERE state='waiting'")
+    if new:
+        c.execute("UPDATE library_auto SET last_doc=? WHERE id=1", (new[-1],))
+    batch = []
+    for paper in papers:
+        if paper["id"] in saved:
+            continue
+        state = "attempted" if len(batch) < 5 else "waiting"
+        key = daily_guides.content_key(paper)
+        inserted = c.execute("""INSERT OR IGNORE INTO library_jobs
+                                SELECT ?,?,? WHERE NOT EXISTS(SELECT 1 FROM guide_history WHERE content=?)""",
+                             (key, paper["id"], state, key))
+        if inserted.rowcount and state == "attempted":
+            batch.append(paper)
+    return batch, config[1]
+
+
+def auto_library():
+    """Process one paid batch off the UI thread. Never automatically replay an attempt."""
+    from labbrief.recommendations import editor
+
+    if not s.PERSONAL or editor.lock.locked() or _review_lock.locked():
+        return
+    # Do not compete for the morning lock when automation is off or idle.
+    with s.db() as c:
+        if not c.execute("""SELECT 1 FROM library_auto WHERE enabled AND
+                            (last_doc < (SELECT max(id) FROM docs)
+                             OR EXISTS(SELECT 1 FROM library_jobs WHERE state='waiting'))""").fetchone():
+            return
+    if not _review_lock.acquire(blocking=False):
+        return
+    try:
+        with s.db() as c:
+            papers, revision = _claim_library_batch(c)
+            _automatic_batch.update(daily_guides.content_key(p) for p in papers)
+        if not papers:
+            return
+        # The claim is durable even if the app stops or the model times out.
+        result = mobile_review.review(papers, deepseek=True, public_only=True)
+        with s.db() as c:
+            c.execute("BEGIN IMMEDIATE")
+            if not c.execute("""SELECT 1 FROM library_auto WHERE enabled AND revision=? AND
+                             EXISTS(SELECT 1 FROM users WHERE id=1 AND active)""", (revision,)).fetchone():
+                return
+            current = _relevant_papers(c, [p["id"] for p in papers])
+            unchanged = [p for p in papers if p in current]
+            notes = result.get("papers", {})
+            daily_guides.save(c, None, unchanged, notes)
+            for paper in unchanged:
+                note = notes.get(paper["id"], {})
+                if note.get("heading") and paper["abstract"] and not note.get("abstract_zh"):
+                    c.execute("INSERT OR REPLACE INTO library_jobs VALUES(?,?,'partial')",
+                              (daily_guides.content_key(paper), paper["id"]))
+            c.execute("UPDATE library_auto SET revision=revision+1 WHERE id=1")
+    finally:
+        _automatic_batch.clear()
+        _review_lock.release()
+
+
+def _library_result(c, papers):
+    notes = daily_guides.load(c, None, papers)
+    guides, remaining = {}, []
+    for paper in papers:
+        doc = paper["id"]
+        note = notes.get(doc)
+        if note:
+            guides[doc] = dict(note, original=paper["abstract"])
+        if not note or (paper["abstract"] and not note.get("abstract_zh")):
+            remaining.append(doc)
+    return dict(guides=guides, remaining=remaining)
+
+
+def library_guides(c, docs):
+    """Attach verified local notes only. Opening/searching the library never bills."""
+    if not s.PERSONAL:
+        return
+    result = _library_result(c, _library_papers(c, docs.values()))
+    for doc, guide in result["guides"].items():
+        docs[doc]["libraryGuide"] = guide
+    for doc in result["remaining"]:
+        docs[doc]["canTranslateLibrary"] = True
+
+
+def translate_library(ids):
+    """Explicit personal action. Do not edit editions, reading state or delivery."""
+    if not s.PERSONAL or not 1 <= len(ids) <= 5 or len(ids) != len(set(ids)):
+        raise ValueError("请选择 1 至 5 篇不同的公开论文。")
+    if not _review_lock.acquire(blocking=False):
+        raise ValueError("正在生成中文导读，请稍后再试。")
+
+    def selected(c):
+        docs = s.visible(c, 1)
+        return _library_papers(c, [docs[doc] for doc in ids if doc in docs])
+
+    try:
+        with s.db() as c:
+            papers = selected(c)
+            if len(papers) != len(ids):
+                raise ValueError("部分论文没有可用的公开题录或已被移除，请刷新文献库。")
+            saved = daily_guides.load(c, None, papers)
+            missing = daily_guides.missing(papers, saved)
+            if not missing:
+                return _library_result(c, papers)
+        generated = mobile_review.review(missing, deepseek=True, public_only=True).get("papers", {})
+        with s.db() as c:
+            c.execute("BEGIN IMMEDIATE")
+            current = selected(c)
+            unchanged = [p for p in missing if p in current]
+            notes = {p["id"]: {**saved.get(p["id"], {}), **generated[p["id"]]}
+                     for p in unchanged if p["id"] in generated}
+            if not notes:
+                raise ValueError("未取得可用译文，请核对公开题录和 DeepSeek 登录状态。已保留现有导读。")
+            daily_guides.save(c, None, unchanged, notes)
+            return _library_result(c, current)
+    finally:
+        _review_lock.release()
 
 
 def desktop_edition(c, uid, day, kind, docs=None):
@@ -321,7 +534,7 @@ def _prepare(day, prefs, manual):
             if not manual and not _subscribed(c):
                 _cancel_pending(c)
                 return None
-            papers = _papers(c, day, key)
+            papers = _papers(c, day, key, automatic=not manual)
         except ValueError:
             if manual:
                 raise
@@ -333,13 +546,20 @@ def _prepare(day, prefs, manual):
             row = None
         if not row:
             queue_daily(c, day)
-        if mode not in ("review", "deepseek"):
+        if not papers or mode not in ("review", "deepseek"):
             return {}
         if row and row["cache"] is not None:
             return json.loads(row["cache"])
         # Record model start before I/O. A crash here resumes with local text, without
         # repeating a possibly billed request. No DB lock is held during inference.
         saved = daily_guides.load(c, day, papers) if mode == "deepseek" else {}
+        if mode == "deepseek":
+            attempted = {r[0] for r in c.execute("SELECT content FROM library_jobs WHERE state!='waiting'")}
+            missing = [p for p in papers if p["id"] not in saved
+                       and daily_guides.content_key(p) not in attempted][:5]
+            if c.execute("SELECT 1 FROM library_auto WHERE enabled").fetchone():
+                c.executemany("INSERT OR REPLACE INTO library_jobs VALUES(?,?,'attempted')",
+                              [(daily_guides.content_key(p), p["id"]) for p in missing])
         c.execute("UPDATE mobile_outbox SET cache='{}' WHERE date=?", (day,))
 
     _check_authorization(day, prefs)
@@ -348,7 +568,6 @@ def _prepare(day, prefs, manual):
         if mode == "deepseek":
             # Even a partial desktop translation is a billed result. Only an
             # explicit desktop request may ask for that abstract again.
-            missing = [p for p in papers if p["id"] not in saved][:5]
             guide = {"papers": _deepseek_notes(missing, saved)}
         else:
             guide = mobile_review.review(papers)
@@ -391,6 +610,32 @@ def _render(day, papers, mode, cache):
     return title, body, detail
 
 
+def _post_words(c):
+    rule = s.rules(c, 1)["topics"]["paper"]
+    return rule["any"] + rule["must"]
+
+
+def _prepare_post_guides(day, prefs, manual):
+    key, enabled, mode = prefs
+    if not enabled or mode != "deepseek" or not _guides_enabled():
+        return
+
+    def selected(c):
+        _check_authorization(day, prefs)
+        if (not _guides_enabled() or (not manual and not _subscribed(c))
+                or not _papers(c, day, key, automatic=not manual)):
+            return [], []
+        posts = mobile_evidence.public_posts(c, day, key, subscriptions=_posts_enabled(subscriptions=True),
+                                             for_guides=True)
+        return posts, _post_words(c)
+
+    try:
+        post_guides.generate(selected, key)
+    except Exception as exc:
+        # The optional supplement must not block delivery or log account data.
+        mobile_review.log.warning("Post selection unavailable (%s)", type(exc).__name__)
+
+
 def _claim(day, prefs, cache, manual):
     """Re-read eligible papers after connecting, and commit before the first POST byte."""
     key, _, mode = prefs
@@ -399,14 +644,39 @@ def _claim(day, prefs, cache, manual):
         _check_authorization(day, prefs)
         if not manual and not _subscribed(c):
             raise ValueError("每日论文订阅已暂停。")
-        papers = _papers(c, day, key)
-        title, body, detail = _render(day, papers, mode, cache)
+        papers = _papers(c, day, key, automatic=not manual)
+        title, body, detail = _render(day, papers, mode, cache) if papers else ("", "", "")
+        supplements = []
         if body and _posts_enabled():
             posts = mobile_evidence.public_posts(c, day, key, subscriptions=_posts_enabled(subscriptions=True))
+            if mode == "deepseek" and _guides_enabled():
+                posts = post_guides.attach(c, posts, _post_words(c), key)
             body, added = mobile_digest.append_posts(body, posts)
             if added:
-                title += f" · 推文 {added} 篇"
+                supplements.append(f"推文 {added} 篇")
                 detail += f" 公众号精选 {added} 篇"
+        if not manual:
+            # De-duplication state belongs to this claim. If the optional
+            # supplement fails, undo its changes and keep the paper message.
+            c.execute("SAVEPOINT github_supplement")
+            try:
+                draft, count = github_digest.append_mobile(c, day, body)
+                if count:
+                    if (not draft or not draft.startswith(body) or len(draft.encode()) > mobile_digest.MAX_BYTES
+                            or key.casefold() in draft.casefold()):
+                        raise ValueError("GitHub 附录不可用。")
+                    body = draft
+                    supplements.append(f"GitHub {count} 项")
+                    detail += f" GitHub {count} 项"
+            except Exception:
+                c.execute("ROLLBACK TO github_supplement")
+            finally:
+                c.execute("RELEASE github_supplement")
+        if supplements:
+            # ServerChan truncates notification titles beyond 32 characters.
+            title = " · ".join([title or f"研讯 · {day}", *supplements])
+            if len(title) > 32:
+                title = " ".join([f"研讯 {day[5:]} 论文晨报", *supplements])
         if not body or key.casefold() in (title + body).casefold():
             raise ValueError("没有可安全推送的内容。")
         if not c.execute("""UPDATE mobile_outbox SET due='',cache=NULL,detail=?
@@ -452,6 +722,7 @@ def _send(*, daily, auto_date=None):
             cache = _prepare(day, prefs, manual=auto_date is None)
             if cache is None:
                 return
+            _prepare_post_guides(day, prefs, manual=auto_date is None)
             attempt = None
 
             def claim():
@@ -489,6 +760,73 @@ def auto_daily(day):
         _send(daily=True, auto_date=day)
     except ValueError:
         return
+
+
+def auto_weekly(at):
+    """One separate GitHub report per week, independent of the paper edition."""
+    if (not s.PERSONAL or at.time() < dt.time(8, 10) or at.date() != s.now().date()
+            or not _weekly_lock.acquire(blocking=False)):
+        return
+    try:
+        _send_weekly(at)
+    except (ValueError, sqlite3.Error, TypeError, KeyError, OSError):
+        # A damaged optional source or a disabled Windows profile can't stop papers.
+        return
+    finally:
+        _weekly_lock.release()
+
+
+def _send_weekly(at):
+    day = at.date().isoformat()
+    week = github_digest.week_of(at.date())
+
+    def ready(c):
+        if c.execute("SELECT 1 FROM users WHERE id=1 AND active").fetchone():
+            return github_digest.weekly_items(c, at.date())
+        return []
+
+    with _history() as c:
+        if not ready(c):
+            return
+    key, enabled, _ = prefs = _preferences()
+    if not key or not enabled:
+        return
+    claimed = False
+
+    def claim():
+        nonlocal claimed
+        with _history() as c:
+            c.execute("BEGIN IMMEDIATE")
+            _check_authorization(day, prefs)
+            items = ready(c)
+            if not items:
+                raise ValueError("周报已处理或配置已改变。")
+            title, body = github_digest.render_weekly(items, week)
+            if len(body.encode()) > mobile_digest.MAX_BYTES or key.casefold() in (title + body).casefold():
+                raise ValueError("无法安全发送周报。")
+            c.execute("INSERT OR REPLACE INTO github_weekly_delivery(week,day,state) VALUES(?,?,'uncertain')",
+                      (week, day))
+            c.executemany("INSERT OR REPLACE INTO github_sent VALUES(?,?,'weekly',?)",
+                          [(item["url"], item["repo"], day) for item in items])
+        claimed = True
+        return title, body
+
+    state = _post(key, "", "", before_send=claim)
+    with _history() as c:
+        if claimed:
+            c.execute("UPDATE github_weekly_delivery SET state=? WHERE week=?", (state, week))
+        else:
+            # Only a failed connection is safe to retry. Never replay a POST.
+            c.execute("BEGIN IMMEDIATE")
+            if not ready(c) or prefs != _preferences() or s.now().date() != at.date():
+                return
+            row = c.execute("SELECT failures FROM github_weekly_delivery WHERE week=?", (week,)).fetchone()
+            failures = row[0] if row else 0
+            retry = ""
+            if state == "offline" and failures < 3:
+                retry = (s.now() + dt.timedelta(minutes=(15, 30, 60)[failures])).isoformat(timespec="seconds")
+            c.execute("INSERT OR REPLACE INTO github_weekly_delivery VALUES(?,?,?,?,?)",
+                      (week, day, "pending" if retry else "rejected", retry, failures + 1))
 
 
 def resume_pending(at):

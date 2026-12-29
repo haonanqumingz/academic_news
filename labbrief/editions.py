@@ -3,7 +3,6 @@
 import json
 
 from labbrief import store as s
-from labbrief.feeds.sources import SOURCES
 
 FIELDS = (
     "id",
@@ -52,14 +51,13 @@ def included(c, uid):
 
 def source_problems(c, uid):
     pref = s.rules(c, uid)
-    active = s.modules(c)
     health = {r["code"]: r for r in c.execute("SELECT * FROM health")}
     problems = []
-    for code, (name, topic, _, _) in SOURCES.items():
+    for code, (name, topic, _, kind) in s.collection_sources(c).items():
         config = pref["topics"][topic]
-        if not active[code] or not active[topic] or not config["enabled"]:
+        if not config["enabled"]:
             continue
-        if SOURCES[code][3] == "wechat" and not config.get("clues"):
+        if kind == "wechat" and not config.get("clues"):
             continue
         if config["sources"] and not {
             name.casefold(),

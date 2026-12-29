@@ -181,7 +181,7 @@ class ReadingTests(unittest.IsolatedAsyncioTestCase):
         url = "/api/edition/daily/" + day
         with s.db() as c:
             doc = s.put(c, dict(type="paper", title="Thermal transport", doi="10.1234/test",
-                               excerpt="Heat transport was measured.", evidence="论文摘要"), 0, "npj")
+                               excerpt="Heat transport was measured.", evidence="论文摘要"), 0, "openalex")
             server.editions.record(c, 1, "daily", s.now(), list(s.visible(c, 1).values()), "web")
             raw = c.execute("SELECT entries FROM editions").fetchone()[0]
         reply = s.pack({"papers": {"1": {"heading": "热输运", "abstract_zh": "测量了热输运。"}}})
@@ -224,11 +224,11 @@ class ReadingTests(unittest.IsolatedAsyncioTestCase):
             with patch.object(server.mobile_push, method, return_value={"enabled": False}) as mock:
                 resp = await self.api.post("/api/mobile/" + route, json=params if route == "config" else {})
                 self.assertEqual(resp.json(), {"enabled": False})
-                mock.assert_called_once_with(*(["SCTexample", False, "links", False, False] if route == "config" else []))
+                mock.assert_called_once_with(*(["SCTexample", False, "links", False, False, False] if route == "config" else []))
         with patch.object(server.mobile_push, "configure", return_value={"format": "review"}) as save:
             resp = await self.api.post("/api/mobile/config", json={**params, "format": "review"})
             self.assertEqual(resp.json(), {"format": "review"})
-            save.assert_called_once_with("SCTexample", False, "review", False, False)
+            save.assert_called_once_with("SCTexample", False, "review", False, False, False)
             resp = await self.api.post("/api/mobile/config", json={**params, "format": secret})
             self.assertEqual(resp.status_code, 422)
             self.assertNotIn(secret, resp.text)
@@ -239,4 +239,10 @@ class ReadingTests(unittest.IsolatedAsyncioTestCase):
             resp = await self.api.post("/api/mobile/config", json={**params, "wechatPosts": True,
                                                                   "wechatSubscriptions": True})
             self.assertEqual(resp.status_code, 200)
-            save.assert_called_with("SCTexample", False, "links", True, True)
+            save.assert_called_with("SCTexample", False, "links", True, True, False)
+            resp = await self.api.post("/api/mobile/config", json={**params, "wechatGuides": "true"})
+            self.assertEqual(resp.status_code, 422)
+            resp = await self.api.post("/api/mobile/config", json={**params, "enabled": True, "format": "deepseek",
+                                                                  "wechatPosts": True, "wechatGuides": True})
+            self.assertEqual(resp.status_code, 200)
+            save.assert_called_with("SCTexample", True, "deepseek", True, False, True)

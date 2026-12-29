@@ -5,10 +5,10 @@ import html
 import json
 import re
 import unicodedata
-from urllib.parse import unquote
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from labbrief import store as s
-from labbrief.feeds import ai4mat, research_wechat, wxfeeds
+from labbrief.feeds import ai4mat, chip_wechat, research_wechat, weread_feed, wxfeeds
 
 
 # Editions omit has_private and may predate the reader's latest actions.
@@ -20,7 +20,8 @@ _PUBLIC = """
     ORDER BY e.source
 """
 _SECRET = re.compile(
-    r"SCT[\w-]{8,}|\b(?:sk-|tvly-|ghp_)[\w-]{6,}|\bbearer\s+\S+"
+    r"SCT[\w-]{8,}|\b(?:sk-|tvly-|ghp_|wrk-)[\w-]{6,}|\bbearer\s+\S+"
+    r"|\bwr_(?:skey|vid|rt)\s*="
     r"|(?:sendkey|api[ _-]?key|token|password|secret|sessionid|密钥|密码|口令)\s*[:=/]",
     re.I,
 )
@@ -67,7 +68,7 @@ def _post_sources(c, item, subscriptions):
     if subscriptions is not True or item.get("private") is not True or not isinstance(feed, str):
         return
     row = c.execute("""
-        SELECT w.name, e.payload FROM wx_subs w
+        SELECT w.name, e.payload, w.success FROM wx_subs w
         JOIN evidence e ON e.owner=w.uid AND e.source='wx:'||w.feed
         WHERE w.uid=1 AND w.active AND w.topic='paper' AND w.feed=? AND e.doc=?
           AND NOT EXISTS (SELECT 1 FROM evidence x WHERE x.doc=e.doc
@@ -77,20 +78,23 @@ def _post_sources(c, item, subscriptions):
     """, (feed, doc)).fetchone()
     if not row:
         return
-    name, raw = row
-    if feed.startswith("rss-"):
+    name, raw, success = row
+    if weread_feed.FEED.fullmatch(feed):
+        if not success:
+            return
+    elif feed.startswith("rss-"):
         saved = c.execute("SELECT url FROM personal_wx_rss WHERE feed=?", (feed,)).fetchone()
         if not saved or feed != "rss-" + s.sha(saved[0])[:32]:
             return
     elif wxfeeds.ID.fullmatch(feed):
         if name != wxfeeds.catalog().get(feed):
             return
-    elif name != (ai4mat.NAME if feed == ai4mat.KEY else research_wechat.NAMES.get(feed)):
+    elif name != (ai4mat.NAME if feed == ai4mat.KEY else research_wechat.INDEX_NAMES.get(feed)):
         return
     yield feed, name, raw
 
 
-def public_posts(c, day, key, *, subscriptions=False):
+def public_posts(c, day, key, *, subscriptions=False, for_guides=False):
     """Recheck public RSS provenance after connecting. Never return excerpts or private fields."""
     from labbrief.recommendations import editor
 
@@ -104,6 +108,7 @@ def public_posts(c, day, key, *, subscriptions=False):
                         (day,)).fetchone()
     if not edition:
         return []
+    votes = c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='wx_post_votes'").fetchone()
     posts, seen = [], set()
     for item in json.loads(edition[0]):
         if (not isinstance(item, dict) or item.get("wx") is not True
@@ -114,6 +119,8 @@ def public_posts(c, day, key, *, subscriptions=False):
         if type(doc) is not int or not 0 < doc < 2**63:
             continue
         if c.execute("SELECT 1 FROM wx_marks WHERE uid=1 AND doc=? AND hide=1", (doc,)).fetchone():
+            continue
+        if votes and c.execute("SELECT 1 FROM wx_post_votes WHERE doc=? AND vote<0", (doc,)).fetchone():
             continue
         title = _text(item.get("title"), key.casefold())
         link = wxfeeds.article_link(item.get("url"))
@@ -128,6 +135,8 @@ def public_posts(c, day, key, *, subscriptions=False):
             label = _text(name, key.casefold())
             if not label or name != item.get("source"):
                 continue
+            if code in chip_wechat.IDS and parse_qs(urlsplit(link).query).get("__biz") != [chip_wechat.IDS[code]]:
+                continue
             try:
                 original = json.loads(raw)
             except (TypeError, ValueError):
@@ -138,11 +147,18 @@ def public_posts(c, day, key, *, subscriptions=False):
                     or original.get("title") != item["title"] or original.get("date") != date
                     or wxfeeds.article_link(original.get("url")) != link):
                 continue
+            if match := weread_feed.FEED.fullmatch(code):
+                if (original.get("evidence") != weread_feed.EVIDENCE or original["url"] != link
+                        or wxfeeds.weread_link("MP_WXS_" + match[1], link) != link):
+                    continue
             # The user may have changed their interests since the issue was prepared.
             if not editor.match(dict(original, wx=True, wxFeed=code, followed=item["private"]), pref, active)[0]:
                 continue
             when = "转载于 " + date if code == ai4mat.KEY else date
-            posts.append(dict(title=title, source=label, date=when, link=link))
+            post = dict(title=title, source=label, date=when, link=link)
+            if for_guides and match:
+                post["book_id"] = "MP_WXS_" + match[1]
+            posts.append(post)
             seen.update((title, link))
             break
         if len(posts) == 2:
@@ -150,9 +166,13 @@ def public_posts(c, day, key, *, subscriptions=False):
     return posts
 
 
-def _matches(c, doc, title, link, link_for, include_read):
+def _matches(c, doc, title, link, link_for, include_read, filters, catalog):
+    from labbrief.recommendations import editor
+
     for code, raw in c.execute(_PUBLIC, (doc, include_read)):
-        source = s.SOURCES.get(code)
+        if code == "openalex-related":
+            code = "openalex"
+        source = catalog.get(code)
         if not source or source[1] != "paper" or source[3] == "wechat":
             continue
         try:
@@ -163,13 +183,26 @@ def _matches(c, doc, title, link, link_for, include_read):
             continue
         if str(original.get("source", "")).startswith("联网检索"):
             continue
-        if original.get("title") == title and link_for(original) == link:
-            yield original
+        if original.get("title") != title or link_for(original) != link:
+            continue
+        if filters:
+            prefs, active = filters
+            if not active.get(code):
+                continue
+            # Use only the active public record for both matching and rendering.
+            # The issue already passed project ranking. Do not rerank it or
+            # apply its own cooldown when checking the reader's current filters.
+            current = dict(original, sources=[original.get("source", "")])
+            if not editor.match(current, prefs, active, project=True)[0]:
+                continue
+        yield original
 
 
-def public_papers(c, items, key, link_for, *, include_read=False):
+def public_papers(c, items, key, link_for, *, include_read=False, recheck=False, limit=True):
     """Use matched public rows only. Already-read rows are for local display only."""
     papers, seen = [], set()
+    catalog = s.source_catalog(c)
+    filters = (s.rules(c, 1), s.modules(c)) if recheck else None
     key = key.casefold()
     for item in items:
         if not _eligible(item) or item.get("private") is not False:
@@ -192,7 +225,7 @@ def public_papers(c, items, key, link_for, *, include_read=False):
         # Keep all displayed fields on a single verified row, preferring an abstract.
         refs = {link.casefold()}
         best, best_rank = None, ()
-        for row in _matches(c, doc, item["title"], link, link_for, include_read):
+        for row in _matches(c, doc, item["title"], link, link_for, include_read, filters, catalog):
             if alias := link_for({"url": row.get("url", "")}):
                 refs.add(alias.casefold())
             abstract = _text(row.get("excerpt"), key) if row.get("evidence") == "论文摘要" else ""
@@ -210,4 +243,4 @@ def public_papers(c, items, key, link_for, *, include_read=False):
         # Stored tags may include imported keywords. Use the built-in taxonomy only.
         best["tags"] = s.tags({"title": title, "excerpt": best["abstract"]})
         papers.append(best)
-    return papers
+    return papers[:filters[0]["topics"]["paper"]["limit"]] if filters and limit else papers

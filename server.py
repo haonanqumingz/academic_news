@@ -23,16 +23,19 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator
 import labris
 import mobile_push
 from labbrief import editions, llm, store as s
-from labbrief.feeds import public_wechat, websearch, wechat_articles, wechrss, wx_directory, wxfeeds
-from labbrief.feeds.sources import SOURCES, resolve
+from labbrief.feeds import github_digest, public_wechat, topic_plan, websearch, wechat_articles, wechrss, wx_directory, wxfeeds
+from labbrief.feeds.sources import resolve, topic_terms
 from labbrief.notifications import interaction, wecom
 from labbrief.papers import paper_actions, reading_notes
+from labbrief.routes import backups, journal_subscriptions, weread
 from labbrief.recommendations import (
     adaptive_weights,
+    discovery,
     editor,
     reading_feedback,
     reading_insights,
     research_projects,
+    semantic,
 )
 from labbrief.zotero import zotero_learning, zotero_local
 
@@ -62,6 +65,7 @@ async def lifespan(app):
 
 
 app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+app.add_middleware(backups.PersonalRequests)
 app.state.papers = paper_actions.PaperChoices()
 app.mount("/assets", StaticFiles(directory=s.ROOT / "static"), name="assets")
 
@@ -287,6 +291,11 @@ class Topic(Form):
 
 class Rules(Form):
     topics: dict[str, Topic]
+    search_sources: list[Literal["openalex", "arxiv"]] | None = None
+    track_citations: StrictBool | None = None
+    find_similar: StrictBool | None = None
+    search_mode: Literal["default", "literal", "bilingual"] | None = None
+    query_terms: list[str] | None = Field(default=None, max_length=18)
     daily: bool
     time: str = Field(pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
     weekly: bool
@@ -304,7 +313,12 @@ class Rules(Form):
         for t in self.topics.values():
             if set(w.casefold() for w in t.exclude) & set(w.casefold() for w in t.must + t.any):
                 raise ValueError("关注词与排除词有冲突")
-        return self.model_dump()
+        if self.search_mode and self.search_mode != "default" and self.query_terms:
+            clean = topic_terms(self.query_terms)
+            if len(clean) != len(self.query_terms):
+                raise ValueError("请使用简短、不重复的公开检索词，每词最多 80 字，勿含邮箱或链接。")
+            self.query_terms = clean
+        return self.model_dump(exclude={"search_sources"}, exclude_none=True)
 
 
 def recommendation_reason(item, ranking):
@@ -390,7 +404,7 @@ def dashboard(u=Depends(user)):
                 "wechrss": wechrss.status(uid),
             },
             "rules": user_rules,
-            "defaultProfile": s.DEFAULT_PROFILE,
+            "defaultProfile": s.GENERAL_PROFILE if s.PERSONAL else s.DEFAULT_PROFILE,
             "curation": (
                 {
                     "dedupeNote": cur["dedupe_note"],
@@ -410,7 +424,8 @@ def dashboard(u=Depends(user)):
             "board": board,
             "modules": active,
             "sources": [
-                {"code": k, "name": v[0], "topic": v[1], "kind": v[3]} for k, v in SOURCES.items()
+                {"code": k, "name": v[0], "topic": v[1], "kind": v[3]}
+                for k, v in s.source_catalog(c).items()
             ],
             "health": [dict(r) for r in c.execute("SELECT * FROM health")],
             "logs": logs,
@@ -432,6 +447,8 @@ def dashboard(u=Depends(user)):
             "previewMode": os.getenv("LAB_TEAM_PREVIEW") == "1",
         }
         if s.PERSONAL:
+            view["discovery"] = discovery.status(c, docs, user_rules, active, ranking)
+            view["github"] = github_digest.snapshot(c)
             view["wechat"]["builtins"] = wxfeeds.builtins(active)
             view["wechat"]["providers"] = providers
             if ranking.groups is not None:
@@ -446,6 +463,9 @@ def dashboard(u=Depends(user)):
                 (uid, f"manual:{uid}"),
             )}
             editor.mark_library(docs, user_rules, active, collected, ranking)
+            if uid == 1:
+                mobile_push.library_guides(c, docs)
+                view["autoGuides"] = mobile_push.auto_guide_status(c)
             for doc, (_, labels) in ranking.zotero.items():
                 docs[doc]["learning"] = labels
             for doc, (bonus, labels) in ranking.feedback.items():
@@ -523,10 +543,11 @@ class FeedAction(Form):
 
 
 @app.post("/api/wechat/catalog")
-def refresh_catalog(u=Depends(user)):
+def refresh_catalog(auto: bool = False, u=Depends(user)):
     if s.PERSONAL:
-        failed = wx_directory.refresh()
-        return {"count": len(wx_directory.directory()[0]), "failed": failed}
+        failed = wx_directory.refresh(automatic=auto)
+        names, providers, _ = wx_directory.directory()
+        return {"count": len(names), "failed": failed, "catalog": names, "providers": providers}
     return {"count": len(wxfeeds.catalog(update=True))}
 
 
@@ -549,6 +570,75 @@ def reading_owner(u=Depends(personal_user)):
     if u["id"] != 1:
         raise HTTPException(403, "仅限本机个人账户使用。")
     return u
+
+
+class GitHubSettings(Form):
+    weekly: StrictBool
+    mobile: StrictBool
+    introductions: StrictBool = False
+    repos: list[str] = Field(max_length=8)
+    mode: Literal["daily", "weekly", "releases"] = "daily"
+
+
+@app.get("/api/github")
+def github_report(u=Depends(reading_owner)):
+    with s.db() as c:
+        return github_digest.snapshot(c)
+
+
+@app.post("/api/github")
+def save_github(form: GitHubSettings, u=Depends(reading_owner)):
+    with s.db() as c:
+        github_digest.configure(c, **form.model_dump())
+        return github_digest.snapshot(c)
+
+
+@app.post("/api/github/refresh")
+def refresh_github(tasks: BackgroundTasks, u=Depends(reading_owner)):
+    github_digest.refresh(force=True, generate=False)
+    with s.db() as c:
+        view = github_digest.snapshot(c)
+        if github_digest.needs_guide(c):
+            tasks.add_task(github_digest.introduce_week)
+            view["generating"] = True
+        return view
+
+
+class PostVote(Form):
+    vote: Literal[-1, 0, 1]
+
+
+@app.post("/api/wechat/posts/{doc}/vote")
+def vote_post(doc: int, form: PostVote, u=Depends(reading_owner)):
+    with s.db() as c:
+        if not editor.wechat_post(s.require_doc(c, 1, doc)):
+            raise ValueError("该条目不是科研公众号文章。")
+        if form.vote:
+            c.execute("INSERT OR REPLACE INTO wx_post_votes(doc,vote,updated) VALUES(?,?,?)",
+                      (doc, form.vote, s.stamp()))
+        else:
+            c.execute("DELETE FROM wx_post_votes WHERE doc=?", (doc,))
+    return {"vote": form.vote}
+
+
+@app.post("/api/related/{doc}")
+def find_related(doc: int, u=Depends(reading_owner)):
+    return discovery.lookup(doc)
+
+
+class QueryPreview(Form):
+    words: list[str] = Field(max_length=80)
+    interests: list[str] = Field(default_factory=list, max_length=80)
+    bilingual: StrictBool = False
+
+
+@app.post("/api/query-preview")
+def preview_query(form: QueryPreview, u=Depends(reading_owner)):
+    if any(len(v) > 160 for v in [*form.words, *form.interests]):
+        raise ValueError("每个检索词最多 80 字。")
+    result = topic_plan.preview(form.words, bilingual=form.bilingual)
+    result["support"] = semantic.support_terms(form.interests or form.words)
+    return result
 
 
 class ArticleLink(Form):
@@ -595,8 +685,27 @@ def update_rules(form: Rules, group: bool = False, preview: bool = False, u=Depe
     if group and not u["admin"]:
         raise HTTPException(403, "群规则仅管理员可修改")
     prefs = form.checked()
+    if not s.PERSONAL and (form.track_citations is not None or form.find_similar is not None):
+        raise ValueError("引文与相似论文仅在个人版提供。")
+    if not s.PERSONAL and (form.search_mode or form.query_terms):
+        raise ValueError("仅个人版支持设置公开检索词。")
+    if form.search_mode in (None, "default"):
+        prefs.pop("query_terms", None)
+        prefs.pop("search_mode", None)
     with s.db() as c:
         if not preview:
+            paper = prefs["topics"]["paper"]
+            words = prefs.get("query_terms") or paper["any"]
+            if (s.PERSONAL and (s.enabled(c, "topic_search") or prefs.get("search_mode")) and paper["enabled"]
+                    and words and not topic_terms(words)
+                    and (form.search_sources if form.search_sources is not None
+                         else (s.enabled(c, "openalex") or s.enabled(c, "arxiv")))):
+                raise ValueError("请填写简短的中英文检索词，勿粘贴链接、邮箱或密钥。")
+            if form.search_sources is not None:
+                if not s.PERSONAL or not (s.enabled(c, "topic_search") or prefs.get("search_mode")):
+                    raise ValueError("当前资料库使用固定信息源")
+                c.executemany("UPDATE switches SET enabled=? WHERE code=?",
+                              [(name in form.search_sources, name) for name in ("openalex", "arxiv")])
             s.save_rules(c, uid, prefs)
             if uid:
                 c.execute("DELETE FROM curations WHERE uid=? AND period=?", (uid, s.now().date().isoformat()))
@@ -916,6 +1025,30 @@ def interact(doc: int, action: str, u=Depends(user), clear_rating: int | None = 
     return {"ok": True}
 
 
+class AutoGuideSetting(Form):
+    enabled: StrictBool
+
+
+@app.get("/api/library/auto")
+def auto_guide_status(u=Depends(reading_owner)):
+    with s.db() as c:
+        return mobile_push.auto_guide_status(c)
+
+
+@app.post("/api/library/auto")
+def save_auto_guides(form: AutoGuideSetting, u=Depends(reading_owner)):
+    return mobile_push.configure_auto_guides(form.enabled)
+
+
+class LibraryTranslation(Form):
+    docs: list[Annotated[int, Field(strict=True, gt=0, lt=2**63)]] = Field(min_length=1, max_length=5)
+
+
+@app.post("/api/library/translate")
+def translate_library(form: LibraryTranslation, u=Depends(reading_owner)):
+    return mobile_push.translate_library(form.docs)
+
+
 @app.post("/api/edition/daily/{period}/translate")
 def translate_daily(period: str, u=Depends(personal_user)):
     if u["id"] != 1:
@@ -1033,6 +1166,7 @@ class MobileConfig(Form):
     format: Literal["links", "digest", "review", "deepseek"] = "links"
     wechatPosts: StrictBool = False
     wechatSubscriptions: StrictBool = False
+    wechatGuides: StrictBool = False
 
 
 @app.get("/api/reading/insights")
@@ -1237,7 +1371,7 @@ def learning_changes(c, uid, profile):
         return {doc: rank for rank, doc in enumerate(papers, 1)}
 
     before = positions(ranking.zotero)
-    signals = editor.learning_signals(c, uid, docs, profile)
+    signals = editor.learning_signals(c, uid, docs, profile, groups=ranking.groups)
     after = positions(signals)
     changes = []
     for doc in after | before:
@@ -1293,7 +1427,8 @@ def learning_clear(u=Depends(personal_user)):
 
 @app.post("/api/mobile/config")
 def mobile_config(form: MobileConfig, u=Depends(personal_user)):
-    return mobile_push.configure(form.sendkey, form.enabled, form.format, form.wechatPosts, form.wechatSubscriptions)
+    return mobile_push.configure(form.sendkey, form.enabled, form.format, form.wechatPosts,
+                                 form.wechatSubscriptions, form.wechatGuides)
 
 
 @app.post("/api/mobile/clear")
@@ -1487,9 +1622,9 @@ def revoke(uid: int, u=Depends(admin)):
 
 @app.post("/api/admin/switch/{code}")
 def switch(code: str, on: bool, u=Depends(admin)):
-    if s.PERSONAL and code not in SOURCES:
-        raise HTTPException(403, "个人版仅支持管理采集来源")
     with s.db() as c:
+        if s.PERSONAL and code not in s.source_catalog(c):
+            raise HTTPException(403, "个人版仅支持管理采集来源")
         if code not in s.modules(c):
             raise ValueError("无此模块")
         if on and code == "summary" and not editor.model_ready():
@@ -1510,14 +1645,18 @@ def switch(code: str, on: bool, u=Depends(admin)):
 
 @app.post("/api/admin/refresh")
 def sync(tasks: BackgroundTasks, code: str = "", u=Depends(admin)):
-    if code and code not in SOURCES:
-        raise ValueError("来源无效")
+    if code:
+        with s.db() as c:
+            if code not in s.source_catalog(c):
+                raise ValueError("来源无效")
     if editor.lock.locked():
         raise ValueError("正在同步，请稍候")
     tasks.add_task(editor.refresh, [code] if code else None)
     if s.PERSONAL:
         from labbrief.notifications.delivery import catch_up
 
+        if not code:
+            tasks.add_task(github_digest.refresh)
         tasks.add_task(catch_up)
     return {"ok": True}
 
@@ -1531,3 +1670,6 @@ def enrich(u=Depends(admin)):
 
 
 app.include_router(collaboration)
+app.include_router(backups.router, dependencies=[Depends(reading_owner)])
+app.include_router(journal_subscriptions.router, dependencies=[Depends(reading_owner)])
+app.include_router(weread.router, dependencies=[Depends(reading_owner)])
