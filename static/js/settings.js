@@ -8,13 +8,15 @@ const sections = [
   ["tools", "文献工具", "library"],
   ["models", "模型与搜索", "ai"],
   ["backups", "备份与恢复", "backup"],
+  ["management", "数据管理", "prefs"],
+  ["updates", "检查更新", "sync"],
 ];
 
 export const isSetting = (name) => sections.some(([key]) => key === name);
 
 export function settingsFrame(view, db) {
   const tabs = sections
-    .filter(([key]) => (key !== "admin" || db.user.admin) && (key !== "wechat" || db.wechat))
+    .filter(([key]) => (!db.trial || key === "prefs") && (key !== "admin" || db.user.admin) && (key !== "wechat" || db.wechat))
     .map(([key, name, glyph]) => `<button type="button" data-act="go:${key}"
       ${view === key ? 'aria-current="page"' : ""}>${icon(glyph)}<span>${name}</span></button>`);
   return `<div class="settings-frame">

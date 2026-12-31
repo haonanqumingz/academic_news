@@ -7,7 +7,7 @@ function row(item) {
   if (item.invalid) return `<li><span class="fine">${esc(item.name)}　文件不可用</span></li>`;
   const size = item.size < 1048576 ? Math.ceil(item.size / 1024) + " KB" : (item.size / 1048576).toFixed(1) + " MB";
   return `<li class="between wrap">
-    <div><strong>${when(item)}</strong> ${item.automatic ? tag("恢复前自动备份") : ""}
+    <div><strong>${when(item)}</strong> ${item.automatic ? tag("自动备份") : ""}
       <p class="fine">${metrics(item)} · ${size}</p>
     </div>
     <button type="button" class="btn ghost compact-btn" data-act="backup:preview" data-name="${esc(item.name)}"

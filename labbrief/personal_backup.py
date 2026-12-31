@@ -131,6 +131,26 @@ def _snapshot(c, *, automatic):
     return path.name
 
 
+def reset_subscriptions():
+    """Reset subscription choices atomically. Leave archived reading and service credentials alone."""
+    with s.db() as c:
+        c.execute("BEGIN IMMEDIATE")
+        if c.execute("SELECT 1 FROM mobile_outbox WHERE due<>''").fetchone():
+            raise ValueError("请等晨报发送结束后再重置。")
+        name = _snapshot(c, automatic=True)
+        c.execute("DELETE FROM switches")
+        c.execute("INSERT INTO switches VALUES('topic_search',1)")
+        s.init_switches(c)
+        c.execute("INSERT OR IGNORE INTO switches SELECT 'journal-' || issn,0 FROM journal_subscriptions")
+        c.executemany("INSERT OR REPLACE INTO switches VALUES(?,1)",
+                      [("adaptive",), ("semantic",), ("explore",)])
+        s.fresh_rules(c)
+        c.execute("UPDATE wx_subs SET active=0 WHERE uid=1")
+        c.execute("UPDATE zotero_profile SET enabled=0 WHERE uid=1")
+        c.execute("DELETE FROM curations WHERE uid=1 AND period=?", (s.now().date().isoformat(),))
+        return name
+
+
 def create():
     with s.db() as c:
         c.execute("BEGIN")
@@ -178,6 +198,10 @@ def _replace(c, src):
     c.execute("""UPDATE library_auto SET last_doc=(SELECT coalesce(max(id),0) FROM docs),
                  revision=revision+1 WHERE id=1""")
     # A backup cannot authorize paid processing or start sending public reading seeds.
+    profile = s.learning_state(c)["active"]
+    if profile and profile.get("watch") in ("review", "append"):
+        profile["watch"] = "off"
+        c.execute("UPDATE zotero_profile SET profile=? WHERE uid=1", (s.pack(profile),))
     prefs = s.rules(c, 1)
     changed = False
     for key in ("smart_curate", "week_ai", "track_citations", "find_similar"):

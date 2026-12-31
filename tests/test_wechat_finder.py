@@ -186,6 +186,7 @@ class WechatFinderTests(unittest.IsolatedAsyncioTestCase):
                     ("/api/wechat/resolve", {"link": article}),
                     ("/api/wechat/bookmark", {"link": article, "title": "森林与城市"}),
                 ])
+                await page.unroute_all(behavior="wait")
                 self.assertEqual(errors, [])
             finally:
                 await browser.close()

@@ -5757,3 +5757,16 @@ dialog:has(.detail-title) {
     transition-duration: 0.01ms !important;
   }
 }
+
+.trial-banner {
+  padding: 10px 16px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 13px;
+  text-align: center;
+}
+#management .tool-row > div { flex: 1 1 290px; min-width: 0; }
+#management .tool-row .fine { max-width: 46em; line-height: 1.75; }
+#management .data-risk button { color: var(--accent); }
+#dataConfirm #dataPhrase { width: 100%; }
+#dataConfirm .modal-foot button:disabled { opacity: .48; }

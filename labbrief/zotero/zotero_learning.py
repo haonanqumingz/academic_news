@@ -65,8 +65,14 @@ def _topic_text(title):
 def _library():
     try:
         with requests.Session() as session:
-            yield z.LocalLibrary(session, deadline=monotonic() + 20)
-    except (AttributeError, KeyError, TypeError, requests.JSONDecodeError):
+            yield z.LocalLibrary(session, deadline=monotonic() + 20, read_only=True)
+    except requests.JSONDecodeError:
+        raise ValueError(z.INVALID) from None
+    except ValueError as exc:
+        if str(exc) == z.UNAVAILABLE:
+            raise ValueError("请打开本机 Zotero，并在设置 → 高级中允许本机应用通信。") from None
+        raise
+    except (AttributeError, KeyError, TypeError):
         raise ValueError(z.INVALID) from None
 
 
@@ -153,13 +159,15 @@ def _top(counts, labels, limit, *, terms=False):
     return out
 
 
-def learn(collection=""):
+def learn(collection="", *, since=""):
     """Count each signal once per distinct paper. Never retain individual records."""
     if collection and not z.KEY.fullmatch(collection):
         raise ValueError("请选择有效的 Zotero 分类。")
     counts = {k: Counter() for k in ("terms", "authors", "journals")}
     labels = {k: {} for k in counts}
     titles, dois = set(), set()
+    newest, added = "", 0
+    recent = Counter()
 
     def count(field, values):
         keys = set()
@@ -168,6 +176,7 @@ def learn(collection=""):
             labels[field].setdefault(key, value)
             keys.add(key)
         counts[field].update(keys)
+        return keys
 
     with _library() as library:
         if collection not in library.paths:
@@ -183,7 +192,16 @@ def learn(collection=""):
                 break
             titles.add(title.casefold())
             dois.update(ids)
-            count("terms", _terms(title))
+            # Combine title phrases with structured subject tags, once per paper.
+            # Do not use custom notes, attachments or collection names as search terms.
+            tags = [_clean(tag["tag"]) for tag in row.get("tags", [])
+                    if isinstance(tag, dict) and isinstance(tag.get("tag"), str) and tag.get("type") == 1]
+            terms = count("terms", [*_terms(title), *(v for v in tags if 2 <= len(v) <= 60)])
+            date = row.get("dateAdded") or ""
+            newest = max(newest, date)
+            if since and date > since:
+                added += 1
+                recent.update(terms)
             count("authors", _authors(row))
             journal = _clean(row.get("publicationTitle"))
             if row["itemType"] == "journalArticle" and 2 <= len(journal) <= 180:
@@ -196,7 +214,8 @@ def learn(collection=""):
     }
     if not any(profile.values()):
         raise ValueError("没有在至少两篇论文中发现共同主题、作者或期刊，请尝试扩大范围。")
-    return dict(count=len(titles), limited=limited, scope=scope, collection=collection, **profile)
+    return dict(count=len(titles), limited=limited, scope=scope, collection=collection,
+                newest=newest, newCount=added, recent=_top(recent, labels["terms"], 8, terms=True), **profile)
 
 
 def match(obj, profile):

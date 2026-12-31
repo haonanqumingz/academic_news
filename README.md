@@ -1,50 +1,56 @@
 # 研讯 · Lab Brief
 
-研讯按研究方向筛选新论文和公众号文章，生成每日晨报。每个科研项目会根据你的收藏、评分和「不感兴趣」反馈单独调整推荐。
+从自己的 Zotero 文献库或几个关键词开始，跨期刊追踪新论文。研讯每天筛选相关论文和公众号文章，生成科研晨报，并根据各个项目的阅读反馈调整推荐。
 
-**[下载研讯 2.0.0 · Windows x64 免安装版](https://github.com/haonanqumingz/academic_news/releases/download/v2.0.0/LabBrief-2.0.0-windows-x64.zip)**　·　[新手指南（PDF）](docs/Quickstart.pdf)　·　[使用手册](docs/Windows-Readme.txt)
+**[下载 2.2.0 · Windows x64 免安装版](https://github.com/haonanqumingz/academic_news/releases/download/v2.2.0/LabBrief-2.2.0-windows-x64.zip)**　·　[新手指南（PDF）](docs/Quickstart.pdf)　·　[使用手册](docs/Windows-Readme.txt)　·　[版本记录](https://github.com/haonanqumingz/academic_news/releases)
 
-适用于 Windows 10 / 11 x64，依赖系统 WebView2，无需安装 Python。程序未签名。
+适用于 Windows 10 / 11 x64，需要系统 WebView2。解压后双击 `LabBrief.exe`，无需安装 Python。程序未签名。
 
-## 界面预览
+## 已经装过研讯？
 
-以下为 1.0.0 个人版界面，使用模拟数据。点击图片可放大。
+- **2.1.0 及以上**　打开「设置 → 检查更新」，点击「检查更新」，选择 GitHub 官方下载或第三方加速镜像 gh-proxy.com。确认后，研讯会校验安装包、备份资料库并重启。两条线路都需要访问 GitHub API。
+- **2.0.0 及更早版本，或检查更新失败**　先备份资料，在系统托盘右键退出研讯。解压上方的 Windows 包，将其中三个文件覆盖到原程序目录，再打开 `LabBrief.exe`。保留原路径可继续使用原快捷方式和启动项。以后可在软件内更新。
 
-[![我的晨报，查看中文摘要、创新点和对当前课题的参考价值](docs/screenshots/morning.png)](docs/screenshots/morning.png)
-
-| 查全文、存笔记 | 查看推荐效果 |
-| :---: | :---: |
-| [![在论文详情选择科研项目、查开放全文或通过机构登录获取](docs/screenshots/detail.png)](docs/screenshots/detail.png) | [![近 28 天的兴趣画像和推荐论文的收藏、已读与评分统计](docs/screenshots/insights.png)](docs/screenshots/insights.png) |
-
-## 生成第一份晨报
-
-解压后双击 `LabBrief.exe`。新资料库不预设研究方向、期刊或公众号。任选一种方式开始。
-
-- **按主题**　输入中英文关键词，勾选 OpenAlex 或 arXiv，点「保存并同步」。检索词会发送给所选平台，默认不限期刊。
-- **按期刊**　点「添加期刊」，按刊名或 ISSN 查询 Crossref，核对后点「订阅」。
-- **已有题录**　点「导入 RIS」，预览并确认。
+同一 Windows 账户下的订阅和阅读记录保存在 `%LOCALAPPDATA%\LabBrief`。升级无需卸载或清空资料。
 
 <details>
-<summary>查看首次设置界面</summary>
+<summary>查看检查更新与数据管理界面</summary>
 
-![自选研究主题、检索来源或按期刊订阅](docs/screenshots/first-settings.png)
+![设置里的检查更新入口](docs/screenshots/updates.png)
+
+「设置 → 数据管理 → 重新引导」会带入当前关注词。想用空白资料库试一遍，点「开始体验」。关闭体验窗口即可丢弃临时数据，原资料库保持不变。
+
+![重新引导、体验模式、重置与卸载](docs/screenshots/management.png)
+
+[了解恢复默认设置、清空个人数据和卸载的区别](docs/GUIDE.md#windows-个人版的数据管理)
 
 </details>
 
-**从旧版升级**　先从系统托盘退出研讯，解压新版后运行 `LabBrief.exe`。在同一 Windows 账户下，原有订阅和阅读记录会保留。
+## 生成第一份晨报
 
-标记「想读」后可按需查全文。你还可以把论文添加到 Zotero，将笔记保存到 Obsidian。个人数据保存在 `%LOCALAPPDATA%\LabBrief`。
+新资料库没有预设研究方向、期刊或公众号。
 
-## 2.0 版功能
+- **已有 Zotero 文献库**　打开本机 Zotero，允许本机通信。点「从 Zotero 生成研究方向」，选整个文库或某个分类，预览并勾选关键词，再点「保存并同步」。
+- **按研究方向检索**　输入中英文关键词，选择 OpenAlex 或 arXiv，可补充同义词。默认不限期刊，检索词会发送给所选平台。
+- **按期刊或清单追踪**　点「添加期刊」，按刊名或 ISSN 搜索并订阅。已有题录可点「导入 RIS」。
 
-**微信读书同步**　电脑需安装 Chrome 或 Edge。先在微信读书把公众号加入书架。打开「设置 → 公众号」，点「扫码登录」，再点「从书架导入」。研讯只同步你选中的账号，按科研兴趣筛选推文。[查看登录与晨报设置](docs/GUIDE.md#个人版公众号与微信晨报)
+![首次设置研究方向、Zotero、期刊与检索来源](docs/screenshots/first-settings.png)
 
-- **键盘阅读**　在晨报或文献库按 `J`、`K` 选择下一篇、上一篇，`Enter` 查看详情，`Esc` 关闭。按 `1` 收藏、`2` 标为想读、`3` 标为已读。
-- **桌面与备份**　窗口会记住上次的大小、位置和最大化状态。在「设置 → 备份与恢复」[备份个人文献库或恢复历史版本](docs/GUIDE.md#个人版备份与恢复)。
-- **追踪研究方向**　新库默认跨期刊检索，按本地词典补充中英文同义词。打开论文的「来源与推荐理由」核对渠道和匹配词，点「查引文与相似论文」继续阅读。
-- **自订来源**　在「设置 → 论文订阅 → 我的期刊」添加期刊。在「设置 → 公众号」点「添加公众号」，输入账号名或主题，找不到时自动更新公开目录。也可粘贴推文或 RSS/Atom 链接。[查看添加步骤](docs/GUIDE.md#添加自己的期刊和公众号)
-- **中文导读**　在文献库开启「自动导读」，为新增相关公开论文翻译标题和摘要、提炼创新点与参考价值。与晨报共用译文。需 Node.js 和已登录的 DeepSeek Harness，按量计费。
-- **微信晨报**　默认关闭。在「设置 → 微信推送」配置 Server酱。开启[公众号精选](docs/GUIDE.md#个人版公众号与微信晨报)后，每天最多额外收到 2 篇相关推文。可选的「推文中文导读」使用 DeepSeek，提炼主要内容、可核对的定量结果和科研建议，按量计费。
-- **GitHub 周报**　在「GitHub 周报 → 管理订阅」订阅每周热门的 10 个项目或关注指定仓库。周榜每周一可单独推送。
+在「设置 → 论文订阅 → 从 Zotero 更新关键词」可开启每周学习。建议选择确认后添加，先审核新词，再用它们检索。
 
-[从源码构建](docs/GUIDE.md#windows-开发与打包)　·　[课题组部署与备份](docs/GUIDE.md#本机课题组版与企业微信)　·　[原项目 zzzy5460/academic_news](https://github.com/zzzy5460/academic_news)
+## 阅读和追踪
+
+[![晨报中的中文摘要、创新点和研究参考价值](docs/screenshots/morning.png)](docs/screenshots/morning.png)
+
+| 查全文、存笔记 | 查看推荐效果 |
+| :---: | :---: |
+| [![按需查找全文并保存到 Zotero 或 Obsidian](docs/screenshots/detail.png)](docs/screenshots/detail.png) | [![按项目查看兴趣画像和阅读反馈](docs/screenshots/insights.png)](docs/screenshots/insights.png) |
+
+以上三张阅读界面截图使用 1.0.0 版的示例数据。
+
+- **追踪论文**　查看来源与推荐理由，追踪引文和相似论文。标记「想读」后按需查全文，支持 Zotero 和 Obsidian。
+- **中文导读**　可选用 DeepSeek 翻译标题、摘要并提炼创新点和参考价值。需要配置模型，按量计费。
+- **微信晨报**　可通过 Server酱接收晨报，每天最多额外附上 2 篇匹配的[公众号文章](docs/GUIDE.md#个人版公众号与微信晨报)。推送默认关闭。
+- **GitHub 周报**　每周一可单独接收 10 个热门项目，还可关注指定仓库的更新。
+
+[添加期刊和公众号](docs/GUIDE.md#添加自己的期刊和公众号)　·　[备份与恢复](docs/GUIDE.md#个人版备份与恢复)　·　[从源码构建](docs/GUIDE.md#windows-开发与打包)　·　[课题组部署](docs/GUIDE.md#本机课题组版与企业微信)　·　[原项目](https://github.com/zzzy5460/academic_news)

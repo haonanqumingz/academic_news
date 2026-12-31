@@ -24,6 +24,8 @@ resource = versioninfo.VSVersionInfo(
 )
 icon = root / "packaging" / "windows" / "LabBrief.ico"
 datas = [(str(root / "static"), "static"), (str(icon), "packaging/windows")]
+for asset in ("packaging/windows/remove.ps1", "docs/Quickstart.pdf", "docs/Windows-Readme.txt"):
+    datas.append((str(root / asset), "packaging/windows"))
 datas.append((str(root / "labbrief/feeds/wechat_accounts.json"), "labbrief/feeds"))
 datas.append((str(root / "labbrief/feeds/wx_directory.json"), "labbrief/feeds"))
 datas.append((str(root / "labbrief/notifications/deepseek_account.mjs"), "labbrief/notifications"))

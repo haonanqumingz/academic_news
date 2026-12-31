@@ -180,6 +180,33 @@ def can_deliver(c, uid):
     return allowed is None or str(uid) in allowed.split(",")
 
 
+def trial():
+    return PERSONAL and os.getenv("LAB_TRIAL") == "1"
+
+
+def init_switches(c):
+    by_topic = PERSONAL and enabled(c, "topic_search")
+    for code in [*SOURCES, *FEATURES]:
+        initial = code not in ("delivery", "bot", "summary")
+        if by_topic and code in SOURCES:
+            initial = code in TOPIC_NAMES or (
+                SOURCES[code][1] == "ai" and SOURCES[code][3] != "wechat"
+            )
+        c.execute(
+            "INSERT OR IGNORE INTO switches VALUES(?,?)",
+            (code, int(initial)),
+        )
+
+
+def fresh_rules(c):
+    p = default_rules()
+    p["search_mode"] = "bilingual"
+    p["smart_curate"] = False
+    p["topics"]["paper"].update(preprints=True, clues=False)
+    p["topics"]["ai"]["enabled"] = False
+    save_rules(c, 1, p)
+
+
 def init():
     with db() as c:
         c.execute("PRAGMA journal_mode=WAL")
@@ -267,17 +294,7 @@ def init():
         fresh = PERSONAL and not c.execute("SELECT 1 FROM users").fetchone()
         if fresh:
             c.execute("INSERT OR REPLACE INTO switches VALUES('topic_search',1)")
-        by_topic = PERSONAL and enabled(c, "topic_search")
-        for code in [*SOURCES, *FEATURES]:
-            initial = code not in ("delivery", "bot", "summary")
-            if by_topic and code in SOURCES:
-                initial = code in TOPIC_NAMES or (
-                    SOURCES[code][1] == "ai" and SOURCES[code][3] != "wechat"
-                )
-            c.execute(
-                "INSERT OR IGNORE INTO switches VALUES(?,?)",
-                (code, int(initial)),
-            )
+        init_switches(c)
         if PERSONAL:
             from labbrief.feeds import github_digest
 
@@ -332,12 +349,7 @@ def init():
                 state TEXT NOT NULL, updated TEXT NOT NULL)""")
         if fresh:
             c.execute("INSERT INTO users(id,name,admin) VALUES(1,'我',1)")
-            p = default_rules()
-            p["search_mode"] = "bilingual"
-            p["smart_curate"] = False
-            p["topics"]["paper"].update(preprints=True, clues=False)
-            p["topics"]["ai"]["enabled"] = False
-            save_rules(c, 1, p)
+            fresh_rules(c)
         if DEMO and not c.execute("SELECT 1 FROM users").fetchone():
             for n, name in enumerate(("海洋", "林溪"), 1):
                 c.execute("INSERT INTO users(id,name,admin) VALUES(?,?,?)", (n, name, int(n == 1)))

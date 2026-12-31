@@ -43,6 +43,58 @@ class BackupTests(unittest.IsolatedAsyncioTestCase):
             c.execute("INSERT INTO reading_folder VALUES('old-folder')")
             c.execute("INSERT INTO tokens VALUES('session-secret',1,'session',0)")
 
+    def test_reset_keeps_library_and_can_be_reversed(self):
+        with s.db() as c:
+            rules = s.rules(c, 1)
+            rules["topics"]["paper"]["any"] = ["new topic"]
+            s.save_rules(c, 1, rules)
+        old = self.snapshot()
+        with patch.object(backup, "_snapshot", side_effect=OSError("disk full")), self.assertRaises(OSError):
+            backup.reset_subscriptions()
+        self.assertEqual(old, self.snapshot())
+        name = backup.reset_subscriptions()
+        with s.db() as c:
+            self.assertEqual(s.rules(c, 1)["topics"]["paper"]["any"], [])
+            self.assertEqual(c.execute("SELECT active FROM wx_subs").fetchone()[0], 0)
+        now = self.snapshot()
+        for table in ("docs", "activities", "research_projects", "journal_subscriptions"):
+            self.assertEqual(old[table], now[table])
+        backup.restore(name)
+        after = self.snapshot()
+        for table in ("prefs", "activities", "wx_subs"):
+            self.assertEqual(old[table], after[table])
+
+    def test_clean_personal_files_only_and_recover(self):
+        from labbrief import desktop_data
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder) / "LabBrief"
+            home.mkdir()
+            with patch.multiple(s, DATA=home, DB=home / "personal.sqlite3"):
+                s.init()
+                with s.db() as c:
+                    s.put(c, dict(type="paper", title="Example", doi="10.1234/test"), 1, "manual:1")
+                name = backup.create()
+                other = home / "private.pdf"
+                other.touch()
+                config = home / "llm/user-1.dpapi"
+                config.parent.mkdir(exist_ok=True)
+                config.touch()
+                desktop_data.clear(home, False)
+                self.assertFalse(s.DB.exists() or config.exists())
+                self.assertTrue((home / "backups" / name).exists())
+                s.init()
+                with s.db() as c:
+                    self.assertEqual(c.execute("SELECT count(*) FROM docs").fetchone()[0], 0)
+                backup.restore(name)
+                with s.db() as c:
+                    self.assertEqual(c.execute("SELECT count(*) FROM docs").fetchone()[0], 1)
+                old = home / "backups/before-2.0.0-20261229-1648/mobile_push"
+                old.mkdir(parents=True)
+                (old / "user-1.dpapi").touch()
+                desktop_data.clear(home, True)
+                self.assertFalse((home / "backups").exists() or s.DB.exists())
+                self.assertTrue(other.exists())
+
     def snapshot(self):
         with s.db() as c:
             return {t: [tuple(r) for r in c.execute("SELECT * FROM " + t)] for t in backup.TABLES}

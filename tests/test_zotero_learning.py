@@ -70,6 +70,23 @@ class LearningTests(unittest.TestCase):
         r._content = json.dumps(rows[start:start + 100]).encode()
         return r
 
+    def test_read_only_old_local_api_never_grants_writes(self):
+        with requests.Session() as session:
+            original = session.request
+            def read(*args, **kwargs):
+                response = original(*args, **kwargs)
+                response.headers.pop("Zotero-Server-ID", None)
+                return response
+            session.request = read
+            library = z.LocalLibrary(session, read_only=True)
+            self.assertIn("PARENTAA", library.paths)
+            with self.assertRaises(ValueError):
+                library.authorize()
+            with self.assertRaises(ValueError):
+                library.request("users/0/items", body=[])
+            with self.assertRaises(ValueError):
+                z.LocalLibrary(session)
+
     def test_collection_tree_uses_keys_not_path_prefixes_and_merges_recent(self):
         options = learning.collections()
         self.assertEqual(len(options), 3)
@@ -157,6 +174,20 @@ class LearningTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "已变化"):
             learning.learn("CHILDAAA")
         self.assertNotIn("users/0/items/top", self.calls)
+
+    def test_new_direction_outside_old_top_terms_and_imported_tags(self):
+        self.rows[""] = [
+            paper(10, "Urban planning and social housing",
+                  tags=[{"tag": "Transit access", "type": 1}, {"tag": "Private label"}]),
+            paper(9, "Urban planning and open spaces",
+                  tags=[{"tag": "Transit access", "type": 1}, {"tag": "Private label"}]),
+            paper(1, "Marine geology and coastal change")]
+        p = learning.learn(since="2026-11-04T00:00:00Z")
+        self.assertEqual(p["newCount"], 2)
+        self.assertIn({"name": "Urban planning", "count": 2}, p["recent"])
+        self.assertIn({"name": "Transit access", "count": 2}, p["recent"])
+        self.assertNotIn("Private label", str(p))
+        self.assertEqual(learning.learn(since=p["newest"])["recent"], [])
 
     def test_pagination_and_limited_flag(self):
         self.rows[""] = [paper(i, f"Heat transfer in sample {i}") for i in range(101, 0, -1)]

@@ -50,6 +50,121 @@ class PersonalTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.headers["referrer-policy"], "no-referrer")
         self.assertNotIn("offline-launch", response.headers["set-cookie"])
 
+    async def test_data_management_guards(self):
+        await self.open_app()
+        path = "/api/data/manage"
+        form = dict(action="clear", confirm=True, phrase="清空个人数据")
+        for change in (dict(phrase=""), dict(confirm=False), dict(action="purge"), dict(path="unexpected"), {}):
+            self.assertIn((await self.api.post(path, json={**form, **change})).status_code, [400, 403, 422])
+        with patch.dict(os.environ, LAB_TRIAL="1"):
+            for endpoint in [path, "/api/data/trial", "/api/mobile/test", "/api/updates/install", "/api/backups"]:
+                self.assertEqual((await self.api.post(endpoint, json=form)).status_code, 403)
+        with patch.object(server.app.state, "finish_data", side_effect=ValueError("cancel"), create=True):
+            self.assertEqual((await self.api.post(path, json=form)).status_code, 400)
+        self.assertEqual((await self.api.get("/api/backups")).status_code, 200)
+
+    async def test_from_zotero_to_first_subscription_and_upgrade_ui(self):
+        try:
+            from playwright.async_api import async_playwright
+        except ImportError:
+            self.skipTest("Playwright is not installed")
+        await self.open_app()
+        errors = []
+        base = str(self.api.base_url).rstrip("/")
+
+        async def intercept(route):
+            r = route.request
+            if not r.url.startswith(base + "/"):
+                return await route.abort()
+            path = r.url[len(base):]
+            if path.startswith("/api/admin/refresh") or path == "/api/refresh":
+                return await route.fulfill(json={"ok": True})
+            if path == "/api/updates/check":
+                return await route.fulfill(json=dict(available=True, version="2.10.0", size=65000000, desktop=True))
+            if path == "/api/updates/install":
+                errors.append("unexpected install")
+                return await route.abort()
+            reply = await self.api.request(r.method, path, json=r.post_data_json)
+            await route.fulfill(status=reply.status_code, body=reply.content,
+                                content_type=reply.headers.get("content-type", ""))
+
+        def topics(scope):
+            return dict(scope="示例", collection=scope, count=25, limited=False, journals=[], authors=[],
+                        terms=[dict(name="Urban planning", count=8), dict(name="Water management", count=6)])
+
+        async with async_playwright() as pw:
+            if not Path(pw.chromium.executable_path).is_file():
+                self.skipTest("Playwright Chromium is not installed")
+            browser = await pw.chromium.launch()
+            try:
+                page = await browser.new_page(viewport={"width": 1200, "height": 820})
+                page.set_default_timeout(5500)
+                page.on("pageerror", lambda error: errors.append(str(error)))
+                await page.route("**/*", intercept)
+                await page.goto(base + "/")
+                await page.fill("#startTerms", "Cities")
+                await page.click('[data-act="learning"]')
+                with patch.object(server.zotero_learning, "learn", side_effect=topics):
+                    await page.click('[data-act="learnPreview"]')
+                    await page.check('input[value="Urban planning"]')
+                await page.click('[data-act="learnMerge"]')
+                await page.wait_for_selector("#learningPanel", state="detached")
+                self.assertEqual(await page.input_value("#startTerms"), "Cities，Urban planning")
+                with s.db() as c:
+                    self.assertEqual(s.search_phrases(c), [])
+                    self.assertEqual(s.learning_state(c)["active"]["watch"], "review")
+                async with page.expect_response("**/api/rules") as response:
+                    await page.click('#startTopics button[type="submit"]')
+                self.assertTrue((await response.value).ok)
+                with s.db() as c:
+                    self.assertIn("Urban planning", s.search_phrases(c))
+                    self.assertIn("openalex", s.collection_sources(c))
+                await page.wait_for_timeout(350)
+                await page.click('.masthead-nav [data-nav="prefs"]')
+                await page.click('[data-act="learning"]')
+                await page.check('input[value="Water management"]')
+                await page.click('[data-act="learnUse"]')
+                await page.wait_for_selector("#learningPanel", state="detached")
+                self.assertEqual(await page.input_value("#paperTerms"), "Cities，Urban planning，Water management")
+                async with page.expect_response("**/api/rules?**") as reply:
+                    await page.click('[data-act="saveRules"]')
+                self.assertTrue((await reply.value).ok)
+                with s.db() as c:
+                    self.assertIn("Water management", s.search_phrases(c))
+                await page.locator('#toast:has-text("个人订阅已保存")').wait_for()
+                await page.click('.settings-nav [data-act="go:updates"]')
+                await page.click('[data-act="checkVersion"]')
+                await page.wait_for_selector('#updateRoutes [data-act="mirror"]')
+                await page.click('#updateRoutes [data-act="github"]')
+                with patch.object(server.app.state, "start_trial", create=True) as start:
+                    await page.reload()
+                    await page.click('.masthead-nav [data-nav="prefs"]')
+                    await page.click('.settings-nav [data-act="go:management"]')
+                    async with page.expect_response("**/api/data/trial"):
+                        await page.click('[data-act="manage:trial"]')
+                    start.assert_called_once()
+                    await page.click('[data-act="go:setup"]')
+                    self.assertIn("Water management", await page.input_value("#startTerms"))
+                    await page.fill("#startTerms", "discard this")
+                    await page.click('[data-act="go:management"]')
+                    with s.db() as c:
+                        self.assertIn("Water management", s.search_phrases(c))
+                    await page.click('[data-act="manage:uninstall"]')
+                    self.assertFalse(await page.is_checked("#purgeData"))
+                    await page.fill("#dataPhrase", "彻底卸载")
+                    await page.check("#purgeData")
+                    self.assertEqual(await page.input_value("#dataPhrase"), "")
+                    self.assertTrue(await page.is_disabled('[data-act="manage:apply"]'))
+                    await page.keyboard.press("Escape")
+                    await page.click('[data-act="manage:reset"]')
+                    await page.fill("#dataPhrase", "恢复默认设置")
+                    await page.click('[data-act="manage:apply"]')
+                    await page.wait_for_selector("#startTerms")
+                    self.assertEqual(await page.input_value("#startTerms"), "")
+                self.assertEqual(errors, [])
+            finally:
+                await browser.close()
+
     async def test_personal_settings_navigation_and_independent_saves(self):
         """Optional browser test. Route the real frontend to the isolated ASGI app."""
         try:

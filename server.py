@@ -27,7 +27,8 @@ from labbrief.feeds import github_digest, public_wechat, topic_plan, websearch, 
 from labbrief.feeds.sources import resolve, topic_terms
 from labbrief.notifications import interaction, wecom
 from labbrief.papers import paper_actions, reading_notes
-from labbrief.routes import backups, journal_subscriptions, weread
+from labbrief.routes import backups, data_management, journal_subscriptions, updates, weread
+from labbrief import __version__
 from labbrief.recommendations import (
     adaptive_weights,
     discovery,
@@ -37,7 +38,7 @@ from labbrief.recommendations import (
     research_projects,
     semantic,
 )
-from labbrief.zotero import zotero_learning, zotero_local
+from labbrief.zotero import zotero_learning, zotero_local, subscriptions as zotero_subscriptions
 
 COOKIE = "lab_" + s.mode()
 
@@ -50,7 +51,7 @@ async def lifespan(app):
         with s.db() as c:
             c.execute("DELETE FROM tokens WHERE purpose='session'")
     tasks = []
-    if os.getenv("LAB_JOBS") == "1":
+    if os.getenv("LAB_JOBS") == "1" and not s.trial():
         from labbrief.notifications.delivery import worker
 
         tasks.append(asyncio.create_task(worker()))
@@ -96,6 +97,13 @@ async def access(req: Request, call_next):
             return Response(status_code=403)
         if req.headers.get("origin") and urlsplit(req.headers["origin"]).netloc != req.headers["host"]:
             return Response(status_code=403)
+        if s.trial() and req.url.path not in {
+            "/api/rules", "/api/query-preview", "/api/admin/refresh", "/api/reading/check",
+            "/api/learning/preview", "/api/learning/apply", "/api/learning/enabled",
+            "/api/learning/clear", "/api/learning/watch", "/api/journals/search",
+            "/api/journals/follow", "/api/journals/unfollow", "/api/ris",
+        }:
+            return JSONResponse({"detail": "体验模式仅供试用订阅，请在主窗口操作。"}, status_code=403)
         if int(req.headers.get("content-length", "0")) > 4_000_000:
             return Response(status_code=413)
     resp = await call_next(req)
@@ -437,6 +445,10 @@ def dashboard(u=Depends(user)):
             "llm": model_settings(uid),
             "websearch": websearch.public_config(uid),
             "jobs": os.getenv("LAB_JOBS") == "1",
+            "version": __version__,
+            "trial": s.trial(),
+            "desktop": hasattr(app.state, "start_trial"),
+            "zoteroChanges": zotero_subscriptions.changes(c) if s.PERSONAL else None,
             "wecom": (
                 {"state": "disabled", "paired": False, "setup": False}
                 if s.PERSONAL else wecom.status(c)
@@ -1312,7 +1324,11 @@ class LearningScope(Form):
     collection: str = Field(default="", pattern=r"^([A-Z0-9]{8})?$")
 
 
-class LearningApproval(Form):
+class LearningWatch(Form):
+    watch: Literal["off", "review", "append"] = "off"
+
+
+class LearningApproval(LearningWatch):
     token: str = Field(pattern=r"^[a-f0-9]{48}$")
 
 
@@ -1388,6 +1404,7 @@ def learning_preview(form: LearningScope, u=Depends(personal_user)):
         app.state.learning_preview = None
         profile = zotero_learning.learn(form.collection)
         profile["learnedAt"] = s.stamp()
+        profile["directions"] = zotero_subscriptions.suggestions(profile)
         with s.db() as c:
             changes = learning_changes(c, u["id"], profile)
         token = secrets.token_hex(24)
@@ -1402,10 +1419,25 @@ def learning_apply(form: LearningApproval, u=Depends(personal_user)):
         if not pending or pending[0] != s.DB or not hmac.compare_digest(pending[1], form.token):
             raise ValueError("预览已失效，请重新学习并核对结果。")
         with s.db() as c:
+            if form.watch != "off":
+                zotero_subscriptions.configure(pending[2], form.watch)
             c.execute("INSERT OR REPLACE INTO zotero_profile VALUES(1,1,?)", (s.pack(pending[2]),))
             result = s.learning_state(c)
         app.state.learning_preview = None
         return result
+
+
+@app.post("/api/learning/watch")
+def learning_watch(form: LearningWatch, u=Depends(personal_user)):
+    with learning_lock, s.db() as c:
+        c.execute("BEGIN IMMEDIATE")
+        profile = s.learning_state(c)["active"]
+        if not profile:
+            raise ValueError("请先启用学习结果。")
+        profile["watch"] = form.watch
+        profile.pop("checked", None)
+        c.execute("UPDATE zotero_profile SET profile=? WHERE uid=1", (s.pack(profile),))
+        return s.learning_state(c)
 
 
 @app.post("/api/learning/enabled")
@@ -1670,6 +1702,8 @@ def enrich(u=Depends(admin)):
 
 
 app.include_router(collaboration)
+app.include_router(data_management.router, dependencies=[Depends(reading_owner)])
+app.include_router(updates.router, dependencies=[Depends(reading_owner)])
 app.include_router(backups.router, dependencies=[Depends(reading_owner)])
 app.include_router(journal_subscriptions.router, dependencies=[Depends(reading_owner)])
 app.include_router(weread.router, dependencies=[Depends(reading_owner)])

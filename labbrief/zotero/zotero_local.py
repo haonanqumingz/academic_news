@@ -67,7 +67,8 @@ def _paths(rows):
 
 
 class LocalLibrary:
-    def __init__(self, session, *, deadline=None):
+    def __init__(self, session, *, deadline=None, read_only=False):
+        self.read_only = read_only
         self.http = session
         self.deadline = deadline
         self.http.trust_env = False
@@ -75,14 +76,19 @@ class LocalLibrary:
         self.version = None
         response = self.request("")
         self.server_id = response.headers.get("Zotero-Server-ID")
-        if not self.server_id or response.headers.get("Zotero-API-Version") != "3":
+        if self.read_only and response.headers.get("Zotero-API-Version") != "3":
+            raise ValueError("请检查 Zotero 本机 API 是否支持版本 3。")
+        if not self.read_only and (not self.server_id or response.headers.get("Zotero-API-Version") != "3"):
             raise ValueError("直接添加需要 Zotero 10 或更新版本，也可以下载 RIS 手动导入。")
-        self.http.headers["Zotero-Server-ID"] = self.server_id
+        if self.server_id:
+            self.http.headers["Zotero-Server-ID"] = self.server_id
         folders = list(self.list_data("collections"))
         self.paths = _paths(folders)
         self.parents = {r["key"]: r.get("parentCollection") for r in folders}
 
     def request(self, path, *, body=None, params=None, headers=None):
+        if self.read_only and (body is not None or path == "local/authorize"):
+            raise ValueError("学习连接只允许读取题录。")
         auth = path == "local/authorize"
         writing = body is not None and not auth
         timeout = (2, 120 if auth else 12)
@@ -195,6 +201,8 @@ class LocalLibrary:
         return config_storage.user_path("zotero", 1)
 
     def authorize(self):
+        if self.read_only:
+            raise ValueError("学习连接只允许读取题录。")
         # Remember only grants explicitly marked persistent, protected by Windows DPAPI.
         path = self.credential_path()
         if sys.platform == "win32":

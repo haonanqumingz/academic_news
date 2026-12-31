@@ -2,6 +2,22 @@
 
 [返回首页](../README.md) · [三页新手指南](Quickstart.pdf) · [Windows 使用手册](Windows-Readme.txt) · [开发计划](PLAN.md) · [原版评审记录](PLAN-review.md) · [原版验收记录](ACCEPTANCE.md)
 
+## Windows 个人版的数据管理
+
+在「设置 → 数据管理」中选择操作。
+
+- 重新引导会带入原有关注词和来源，修改后点「保存并同步」。取消返回可放弃尚未保存的词。
+  单独确认的 Zotero 学习、期刊订阅和 RIS 导入会立即生效。
+- 开始体验会打开临时空白窗口，不发送推送、不调用付费模型。可试用 Zotero 和论文订阅。
+  点「保存并同步」会向所选来源发送公开检索词。关闭体验窗口即丢弃临时资料，主窗口照常运行。
+- 恢复默认设置会重置论文关注词、来源、推荐选项和晨报时间，暂停自订期刊、公众号和 Zotero 学习。
+  文献、项目、阅读记录、推送账号及 GitHub 设置会保留。重新设置关注词后请检查推送时间。
+- 清空个人数据会清除当前资料、登录状态和密钥，重启后回到首次引导。重置和清空前都会自动备份。
+  「设置 → 备份与恢复」可恢复文献和订阅。此备份未加密，不含服务密钥，清空后需重新配置账号。
+- 彻底卸载会移除当前程序和指向它的快捷方式、开机启动项及晨报计划任务。默认保留本机资料。
+  另勾选删除资料会永久删除研讯个人库和研讯管理的本机备份。请先另存要保留的备份。
+  清空与卸载都需要输入确认文字并通过 Windows 确认。外部的 Zotero 库、笔记、论文和其他下载包不受影响。
+
 ## 源码导览
 
 以下命令均从仓库根目录运行。个人桌面版从 [desktop.py](../desktop.py) 启动，课题组版从 [team.py](../team.py) 启动。[manage.py](../manage.py) 提供网页服务、采集、预览和备份等命令。
@@ -12,6 +28,10 @@
 - [examples/](../examples/) 提供演示数据和 RIS 样例，[tests/](../tests/) 存放回归测试。
 
 ## 个人版的筛选与推送
+
+2.1.0 支持从 Zotero 生成订阅。新用户打开本机 Zotero 并允许本机通信，在首页点「从 Zotero 生成研究方向」。选定范围，点「学习并预览」，勾选关键词并填入，再核对来源并点「保存并同步」。已有用户在「设置 → 论文订阅 → 从 Zotero 更新关键词」合并到草稿，保存后生效。每周学习可选确认后添加或自动追加。建议优先使用确认模式，尤其是涉及未公开课题时。
+
+「设置 → 检查更新」读取 [GitHub 正式版](https://github.com/haonanqumingz/academic_news/releases/latest) 记录，安装时可选择第三方加速镜像 gh-proxy.com 或 GitHub 直连。两个下载渠道都需要通过 GitHub API 核对正式版文件的 SHA-256。仅在 Windows 个人版中提供安装，升级前请保存正在编辑的内容。
 
 在「设置 → 论文订阅 → 主题检索」可预览实际中英文检索式。旧库默认沿用原查询，主动改为按主题检索后才会提交查询词。独立设置公开检索词不改变本地关注词。中英文扩展模式每天轮换一批，每批最多 18 个词，检索和预览共用 [topic_plan](../labbrief/feeds/topic_plan.py)。具体方向与辅助词混用时，只有单个辅助词且无明确项目依据的论文不再补位。公众号正负反馈可撤销，独立于论文反馈。
 
@@ -34,9 +54,13 @@ py -3.12 -m venv .venv
 
 如需运行设置页的浏览器回归测试，请在测试环境中安装 `playwright` 并执行 `python -m playwright install chromium`。上述测试命令会自动识别，缺少浏览器环境时跳过该项。Windows 免安装包已包含 Playwright。微信读书同步另需本机安装 Chrome 或 Edge。
 
-[构建脚本](../build-desktop.ps1) 使用 [PyInstaller 配置](../packaging/windows/LabBrief.spec) 和[应用图标](../packaging/windows/LabBrief.ico)，生成 `dist\LabBrief-2.0.0-windows-x64.zip`。压缩包包含 `LabBrief.exe`、[三页新手指南](Quickstart.pdf) 和 [Windows 使用手册](Windows-Readme.txt)。托盘、EXE 文件属性和压缩包名使用 [labbrief/__init__.py](../labbrief/__init__.py) 中的版本号。
+[构建脚本](../build-desktop.ps1) 使用 [PyInstaller 配置](../packaging/windows/LabBrief.spec) 和[应用图标](../packaging/windows/LabBrief.ico)，生成 `dist\LabBrief-2.2.0-windows-x64.zip`。压缩包包含 `LabBrief.exe`、[三页新手指南](Quickstart.pdf) 和 [Windows 使用手册](Windows-Readme.txt)。托盘、EXE 文件属性和压缩包名使用 [labbrief/__init__.py](../labbrief/__init__.py) 中的版本号。
 
 ### Windows 个人版首次使用与升级
+
+2.1.0 起可从「设置 → 检查更新」选择下载线路。升级前保存正在编辑的内容，并确认当前程序目录可写。升级程序会检查 GitHub 提供的 SHA-256，在本机备份资料库和旧程序，然后安装并重启。
+
+2.0.0 及更早版本需要手动升级一次。先在「设置 → 备份与恢复」备份资料。没有备份入口时，退出研讯后复制整个 `%LOCALAPPDATA%\LabBrief` 目录到安全位置。确保已从系统托盘退出程序，再从[正式发布页](https://github.com/haonanqumingz/academic_news/releases/latest)下载文件名以 `-windows-x64.zip` 结尾的包。解压到原程序目录，覆盖 `LabBrief.exe`、`Quickstart.pdf` 和 `Windows-Readme.txt`。运行新版后检查「设置 → 检查更新」显示的当前版本。保留原路径可继续使用原快捷方式和启动项。
 
 新资料库没有预填的研究方向、固定期刊或公众号。打开「我的晨报」，可任选一种方式开始。
 

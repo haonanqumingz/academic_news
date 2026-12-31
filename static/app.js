@@ -3,8 +3,11 @@ import { mountReadingTool } from "./js/reading-settings.js";
 import { provenance, relatedPapers, relatedResults, trackingOptions } from "./js/discovery.js";
 import { mountWxFinder, wechatHelp, wxArticleLink, wxFinder, wxMatches, wxProvider } from "./js/wechat-finder.js";
 import { mountWeread } from "./js/weread.js";
+import { managementPage, manage } from "./js/data-management.js";
+import { mountUpdates } from "./js/updates.js";
 import { mountBackups, backupAction } from "./js/backups.js";
 import { markKeys, readingHint, readingKey, rememberReadingFocus } from "./js/reading-keys.js";
+import { watchSettings, topicPicker, mergedTopics } from "./js/zotero-topics.js";
 import { settingsFrame, isSetting, toolsPage, pushPage } from "./js/settings.js";
 
 const $ = (s) => document.querySelector(s),
@@ -241,6 +244,11 @@ async function boot() {
   if (personalMode) {
     document.title = "研讯 · 个人版";
     if (sessionStorage.getItem("lab_restored")) view = "backups";
+    if (sessionStorage.getItem("lab_reset")) {
+      sessionStorage.removeItem("lab_reset");
+      view = "setup";
+      setTimeout(() => toast("已恢复默认设置，原订阅可从备份与恢复中找回"), 500);
+    }
     Object.assign(routes, { library: "文献库", log: "往期存档", admin: "期刊与来源", prefs: "设置" });
   }
   if (demo) {
@@ -419,6 +427,7 @@ function normalizeProjectFilter() {
 function draw() {
   normalizeProjectFilter();
   if (view === "wechat" && !db.wechat) view = "home";
+  if (db.trial && isSetting(view) && view !== "prefs") view = "prefs";
   if (view === "admin" && !db.user.admin) view = "home";
   const savedCount = !personalMode && db.modules.favorites ? db.items.filter((i) => i.activity.save).length : 0;
   const navTab = (k) =>
@@ -426,7 +435,7 @@ function draw() {
   const drawerTab = (k) =>
     `<button type="button" class="drawer-nav ${view === k ? "active" : ""}" data-nav="${k}" data-act="go:${k}">${icon(k)}<span>${routes[k]}</span>${k === "saved" ? `<em>${savedCount}</em>` : ""}</button>`;
 
-  const primaryTabs = personalMode ? ["home", "library", "insights", "github"] : ["home", "library", "group"];
+  const primaryTabs = db.trial ? ["home", "library"] : personalMode ? ["home", "library", "insights", "github"] : ["home", "library", "group"];
   if (!personalMode) {
     if (db.wechat) primaryTabs.splice(2, 0, "wechat");
     if (db.modules.favorites) primaryTabs.push("saved");
@@ -514,6 +523,7 @@ function draw() {
     </div>`}
   </aside>
 
+  ${db.trial ? '<div class="trial-banner" role="status"><strong>新用户体验</strong>　临时资料库 · 不发送推送或调用付费模型　关闭窗口即结束</div>' : ""}
   <main id="page" class="page"></main>
 </div>`;
   page();
@@ -691,7 +701,8 @@ async function previewQuery(start) {
   const target = $(start ? "#startPreview" : "#queryResult");
   const mode = start ? ($("#startExpand").checked ? "bilingual" : "literal") : $("#queryMode").value;
   const interests = splitTerms($(start ? "#startTerms" : "#paperTerms").value);
-  const words = !start && mode !== "default" ? splitTerms($("#queryTerms").value) : [];
+  const words = start ? (view === "setup" ? db.rules.query_terms || [] : []) :
+    mode !== "default" ? splitTerms($("#queryTerms").value) : [];
   const fixed = !start && mode === "default" && !db.modules.topic_search;
   const result = await api("query-preview", { words: words.length ? words : interests, interests, bilingual: mode === "bilingual" });
   if (!target.isConnected) return;
@@ -706,10 +717,12 @@ async function previewQuery(start) {
 
 function firstSubscription() {
   return `<section class="welcome start-reading" aria-labelledby="welcomeTitle">
-    <header class="between wrap"><span class="page-kicker">设置第一份晨报</span><span class="fine">随时可在「设置 → 论文订阅」中修改</span></header>
+    <header class="between wrap"><span class="page-kicker">${view === "setup" ? "重新运行新手引导" : "设置第一份晨报"}</span>
+      ${view === "setup" ? btn("go:management","取消并返回","","text-link") : '<span class="fine">随时可在「设置 → 论文订阅」中修改</span>'}</header>
     <div class="starter-layout">
       <form id="startTopics" class="stack">
         <h1 id="welcomeTitle">你想追踪什么研究？</h1>
+        ${view === "setup" ? '<p class="fine">已填入现有关注词。保存会启用论文订阅并按新选择检索，保留其他筛选条件和单独填写的公开检索词。期刊订阅和 RIS 导入会即时生效。</p>' : ""}
         <label for="startTerms">输入你的研究方向，多个用逗号分隔。默认跨期刊检索。</label>
         <textarea id="startTerms" name="terms" rows="2" required aria-describedby="startHint" placeholder="输入研究主题，或点击下方示例"></textarea>
         <div class="row wrap topic-examples">${topicExamples.map(([label], i) => btn("example:" + i, label, "", "pick-btn")).join("")}</div>
@@ -729,6 +742,8 @@ function firstSubscription() {
       </form>
       <aside class="stack">
         <h2>也可以从这里开始</h2>
+        <div>${btn("learning", "从 Zotero 生成研究方向", "library", "btn ghost")}
+          <p class="fine">打开本机 Zotero，选择文库或分类，勾选识别到的关键词。</p></div>
         <div>${btn("journalSearch", "添加期刊", "plus", "btn ghost")}
           <p class="fine">搜刊名或 ISSN，核对出版方后点「订阅」。可单独跟踪期刊，也可与主题检索一起用。</p></div>
         ${db.modules.ris ? `<div>${btn("ris", "导入 RIS", "upload", "btn ghost")}<p class="fine">已有文献清单？导入 RIS 文件即可在本机阅读题录。</p></div>` : ""}
@@ -1156,9 +1171,23 @@ function page() {
   clearTimeout(autoGuideTimer);
   syncNav();
   let el = $("#page");
+  if (personalMode && view === "setup") {
+    el.innerHTML = firstSubscription();
+    $("#startTerms").value = db.rules.topics.paper.any.join("，");
+    $("#startTerms").focus();
+    return;
+  }
   if (personalMode && isSetting(view)) {
     el.innerHTML = settingsFrame(view, db);
     el = el.querySelector(".settings-body");
+    if (view === "management") {
+      el.innerHTML = managementPage(db);
+      return;
+    }
+    if (view === "updates") {
+      mountUpdates(el, api, db.version);
+      return;
+    }
     if (view === "backups") {
       mountBackups(el, api);
       return;
@@ -2795,6 +2824,28 @@ function learningDialog() {
   const panel = $("#learningPanel"), status = $("#learnStatus"), content = $("#learnView");
   const current = () => panel.isConnected && modal.open;
   let saved, proposal, choices = [], scope = "", loaded = false;
+  const picker = (profile, preview) => topicPicker(profile,
+    $("#startTerms") ? splitTerms($("#startTerms").value) : (draft || db.rules).topics.paper.any,
+    (draft || db.rules).topics.paper.exclude, preview);
+  function mergeWords() {
+    const field = $("#startTerms") || $("#paperTerms");
+    const existing = field ? splitTerms(field.value) : (draft || db.rules).topics.paper.any;
+    const selected = Array.from(panel.querySelectorAll('input[name="zoteroTerm"]:checked'), el => el.value);
+    return mergedTopics(existing, selected, $("#startTerms") && !$("#startExpand").checked ? 18 : 80);
+  }
+  async function fill(words) {
+    if (!$("#startTerms") && !$("#paperTerms")) await go("prefs");
+    const field = $("#startTerms") || $("#paperTerms");
+    if (!field) throw Error("请打开论文订阅再填入关键词。");
+    field.value = words.join("，");
+    field.dispatchEvent(new Event("input", {bubbles:true}));
+    if ($("#startTerms") && !$("#startTopics input[name=source]:checked")) {
+      $("#startTopics input[value=openalex]").checked = true;
+    }
+    modal.close();
+    field.focus();
+    toast($("#startTerms") ? "请核对关键词和来源，点击保存并同步" : "已合并入草稿，请核对后保存设置");
+  }
 
   function render() {
     const { active, enabled } = saved;
@@ -2808,6 +2859,8 @@ function learningDialog() {
             ${btn("learnApply", active ? "替换并启用" : "启用学习结果", "", "btn primary")}</div>
         </div>
         ${empty ? '<p class="hint">没有提取到重复出现的主题、作者或期刊，请扩大范围后再试。</p>' : ""}
+        ${watchSettings(active, true)}
+        ${picker(profile, true)}
         ${learningProfile(profile)}
         ${empty ? "" : learningChanges(proposal.changes)}`;
       $('[data-act="learnApply"]').disabled = empty;
@@ -2818,7 +2871,7 @@ function learningDialog() {
         <h3>从文献库学习阅读偏好</h3>
         ${tag(enabled ? "已启用" : active ? "已停用" : "未启用", enabled ? "ok" : "")}
       </div>
-      <p class="sub">研讯在本机分析最近加入的最多 500 条期刊论文、会议论文和预印本。启用后为符合订阅条件的论文加分，保留原有筛选词和历史晨报。</p>
+      <p class="sub">先打开 Zotero，在「设置 → 高级」允许本机通信。研讯从最近 500 篇论文的题名和自动标签提取重复主题。仅启用学习结果可调整排序，勾选主题可生成订阅。</p>
       <div class="between wrap"><label for="learningScope">学习范围 · 含子分类</label>
         ${btn("learnLoad", loaded ? "刷新分类" : "加载分类", "sync", "text-link")}</div>
       <select id="learningScope"><option value="">我的文库（全部）</option>
@@ -2829,7 +2882,7 @@ function learningDialog() {
         ${active ? btn("learnToggle", enabled ? "停用" : "恢复启用", "", "btn ghost") +
           btn("learnClear", "清除学习结果", "", "text-link") : '<small>请先打开 Zotero，预览后再决定是否启用。</small>'}
       </div>
-    </section>${active ? learningProfile(active) : ""}`;
+    </section>${active ? watchSettings(active, false) + picker(active, false) + learningProfile(active) : ""}`;
     $("#learningScope").value = scope;
   }
 
@@ -2865,7 +2918,18 @@ function learningDialog() {
       } else if (action === "learnPreview") {
         proposal = await api("learning/preview", { collection: scope });
       } else {
-        if (action === "learnApply") saved = await api("learning/apply", { token: proposal.token });
+        if (action === "learnUse") return await fill(mergeWords());
+        const words = action === "learnMerge" ? mergeWords() : null;
+        const watch = $("#zoteroWatch")?.value || "off";
+        if (watch === "append" && saved.active?.watch !== "append" &&
+            ["learnMerge", "learnApply", "learnWatch"].includes(action) &&
+            !confirm("允许每周自动追加新词？新增关注词可能发给已启用的检索平台，手动词和单独的公开检索词会保留。")) {
+          status.textContent = "已取消，设置未更改。";
+          return;
+        }
+        if (action === "learnApply" || words) saved = await api("learning/apply", { token: proposal.token, watch });
+        if (action === "learnWatch") saved = await api("learning/watch", {watch});
+        if (words && current()) return await fill(words);
         if (action === "learnToggle") saved = await api("learning/enabled", { enabled: !saved.enabled });
         if (action === "learnClear") {
           saved = await api("learning/clear", {});
@@ -2874,7 +2938,7 @@ function learningDialog() {
           choices = [];
         }
         proposal = null;
-        note = saved.enabled ? "已启用，新推荐将按学习结果加分。" : saved.active ? "已停用，学习结果已保留。" : "已清除学习结果。";
+        note = action === "learnWatch" ? "已保存学习方式，停用学习期间不会自动更新。" : saved.enabled ? "已启用，新推荐将按学习结果加分。" : saved.active ? "已停用，学习结果已保留。" : "已清除学习结果。";
         // Keep the open preferences form intact, including edits outside the rules draft.
         try {
           const previous = db;
@@ -2946,6 +3010,9 @@ function personalSettings(p) {
         <textarea id="paperTerms" data-rule="paper.any" rows="3" aria-describedby="termHint" placeholder="填写研究主题，按期刊订阅时可留空">${esc(paper.any.join("，"))}</textarea>
         <p id="termHint" class="fine">逗号或换行分隔。明确方向优先，只有宽泛词命中的论文不凑数。
           <span id="searchNotice">${queryNotice(p)}</span></p>
+        <div class="row wrap">${btn("learning", "从 Zotero 更新关键词", "library", "btn ghost compact-btn")}
+          ${db.zoteroChanges?.pending ? tag(db.zoteroChanges.pending+" 个新词待确认","ok") : ""}
+          ${db.zoteroChanges?.unavailable ? tag("等待 Zotero 连接","warn") : ""}</div>
         ${presetButtons("preset")}
       </div>
       <div class="row wrap subscription-time">
@@ -4149,6 +4216,9 @@ async function act(action, el) {
     }
     return;
   }
+  if (personalMode && view === "management" && a === "manage") {
+    return manage(id, {api, show, modal, toast, edited: draft && JSON.stringify(draft) !== JSON.stringify(pref())});
+  }
   if (personalMode && view === "backups" && a === "backup") {
     return backupAction(id, el, { api, show, modal, edited: draft && JSON.stringify(draft) !== JSON.stringify(pref()) });
   }
@@ -5205,9 +5275,13 @@ document.addEventListener("submit", async (e) => {
       const prefs = structuredClone(db.rules);
       prefs.topics.paper.any = words;
       prefs.search_mode = data.expand ? "bilingual" : "literal";
-      delete prefs.query_terms;
+      if (view === "setup") {
+        if (!confirm("保存这些关注词并启用选中的检索来源？公开检索词会提交给所选平台，其他订阅和阅读记录会保留。")) return;
+        prefs.topics.paper.enabled = true;
+      } else delete prefs.query_terms;
       if (providers.includes("arxiv")) prefs.topics.paper.preprints = true;
       await api("rules", { ...prefs, search_sources: providers });
+      if (view === "setup") view = "home";
       await reload();
       return await act("refresh");
     }

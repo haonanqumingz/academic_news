@@ -526,6 +526,14 @@ async def _scheduled_tick(at, collection):
     await tick(at)
 
 
+async def _zotero_tick():
+    from labbrief.zotero import subscriptions
+    try:
+        await asyncio.to_thread(subscriptions.refresh_due)
+    except Exception as exc:
+        log.warning("Local Zotero refresh interrupted (%s)", type(exc).__name__)
+
+
 async def _library_tick():
     try:
         await asyncio.to_thread(mobile_push.auto_library)
@@ -570,6 +578,8 @@ async def worker():
                         work.append(collection)
                     work.append(asyncio.create_task(_scheduled_tick(at, collection if s.PERSONAL else None)))
                 if s.PERSONAL:
+                    if missed or at.minute % 30 == 0:
+                        work.append(asyncio.create_task(_zotero_tick()))
                     work.append(asyncio.create_task(_library_tick()))
                 for job in work:
                     jobs.add(job)

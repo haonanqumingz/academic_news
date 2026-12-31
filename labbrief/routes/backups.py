@@ -66,12 +66,16 @@ def folder(request: Request):
     return {"ok": True}
 
 
+def ensure_idle():
+    if _active != 1 or backups.restoring or backups.working() or editor.is_enriching(1) or editor.lock.locked():
+        raise HTTPException(409, "后台仍在处理数据，请稍后再试。")
+
+
 @router.post("/restore")
 async def restore(form: Restore, request: Request):
     if not form.confirm:
         raise HTTPException(400, "请先确认恢复。")
-    if _active != 1 or backups.restoring or backups.working() or editor.is_enriching(1) or editor.lock.locked():
-        raise HTTPException(409, "后台仍在处理数据，请稍后再恢复。")
+    ensure_idle()
     backups.restoring = True
     try:
         rollback = await run_in_threadpool(_run, backups.restore, form.name)
